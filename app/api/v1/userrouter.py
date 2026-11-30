@@ -13,10 +13,12 @@
 （忘记密码走的是 6 位数字验证码，不是长令牌链接：短码必须 bcrypt + 限尝试次数）。
 """
 
+import logging
 from datetime import timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import DB, AdminUser, CurrentToken, CurrentUser, ResetAccount
 from app.core.config import settings
@@ -29,6 +31,7 @@ from app.core.security import (
 )
 from app.db.crud import token_crud, user_crud
 from app.db.models import UserRole
+from app.rag.memory.store import get_long_term_memory
 from app.schemas.common import ApiResponse, PageData, PageParams
 from app.schemas.user_schemas import (
     AccountDelete,
@@ -42,6 +45,8 @@ from app.schemas.user_schemas import (
     UserUpdate,
 )
 from app.services import password_reset, user_cache
+
+logger = logging.getLogger("app.api.user")
 
 router = APIRouter(
     prefix="/user",
@@ -226,9 +231,30 @@ async def verify_password_reset(
     )
     return ApiResponse.ok(msg=f"密码已重置，请用新密码登录（已下线 {revoked} 个登录端）：{user.username}")
 
+
+async def _clear_long_term_memory(user_id: str) -> int:
+    """注销时清掉这个人的长期记忆，best-effort，**绝不让注销失败**
+
+    为什么非要不 catch-all：用户行此刻已经提交了，抛错回不去（"注销失败"但密码已废、
+    token 已吊销 = 半死状态比留几条孤儿记忆更糟）。记忆后端是同步的（连 PG / 读 JSONL），
+    丢线程池跑，别占事件循环 —— 和 app/rag/chat.py 里的车道保持一致。
+
+    为什么要显式清：**外键级联管不到它**。pgvector 车道只按 `cmetadata->>'user_id'` 关联
+    （langchain 建的表到 users 没有外键），local 车道是 `var/memory/local/{user_id}.jsonl`。
+    不写这一段就是"人注销了、库里还留着这个人的原话"。2026-11-28 实测确实漏过：
+    删掉临时账号后 `long_term_memory` 里那条向量还在。
+    磁盘原件不在这里处理 —— 用户行没了它就是孤儿，那是 `scripts/prune_data.py` 的活。
+    """
+    try:
+        return await run_in_threadpool(get_long_term_memory().clear_user, user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("注销账号：长期记忆清理失败 user_id=%s 原因=%s（账号已删除，不影响注销）", user_id, exc)
+        return -1
+
+
 @router.post("/delete", response_model=ApiResponse[None], summary="注销账号")
 async def delete_user(payload: AccountDelete, current_user: CurrentUser, db: DB):
-    """注销账号：需要密码确认，关联的 token / documents 会被级联删除"""
+    """注销账号：需要密码确认，关联的 token / documents 由外键级联删除，长期记忆显式清理"""
     user = await user_cache.load_for_write(current_user.id, db)
     if user is None:
         raise UnauthorizedError("账号不存在或已注销，请重新登录")
@@ -236,11 +262,16 @@ async def delete_user(payload: AccountDelete, current_user: CurrentUser, db: DB)
     if not verify_password(payload.password, user.hashed_password):
         raise UnauthorizedError("密码不正确，无法注销账号")
 
+    user_id = str(user.id)   # 删除之后再取属性拿到的是过期实例，先存下来
     if not await user_crud.delete_user(user, db):
         raise ConflictError("账号注销失败，请稍后重试")
 
     # 注销是硬删。键必须删掉：缓存不该依赖"token 级联删除反正会挡住"这种间接正确性
-    await user_cache.invalidate(user.id)
+    await user_cache.invalidate(user_id)
+
+    cleared = await _clear_long_term_memory(user_id)
+    if cleared > 0:
+        logger.info("注销账号：同时清掉 %s 条长期记忆 user_id=%s", cleared, user_id)
 
     return ApiResponse.ok(msg="账号已注销")
 

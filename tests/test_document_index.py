@@ -18,9 +18,12 @@ from app.services import process_document as pd
 from app.services import vector_index
 from app.services.chunker import chunk_blocks, chunk_parsed_document
 from app.services.parsers.base import ParsedBlock, ParsedDocument
+from app.services.process_document import data_root
 from tests.test_schema_models import _add_doc, _add_kb, _add_user
 
-DATA_DIR = Path("data/test-index")
+# 必须落在 data_root() 里面：_safe_document_path 只认当前配置的根目录，
+# 写死 "data/..." 在测试车道（DATA_DIR=data/test-run）下会被当成越界路径拒掉
+DATA_DIR = Path(data_root()) / "test-index"
 
 
 @pytest.fixture()

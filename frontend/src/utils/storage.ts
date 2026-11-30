@@ -49,3 +49,63 @@ export function setLastUsername(name: string): void {
     /* 忽略 */
   }
 }
+
+/**
+ * 「随手记」的草稿与上次选的知识库。
+ *
+ * 为什么放这里而不是散在视图里：和 token 同一条理由 —— 装进 Capacitor 壳之后要换原生
+ * Preferences，只改这一个文件。而且草稿是"丢了用户会真的生气"的那类数据，
+ * 读写都必须静默失败（隐私模式里 localStorage 直接抛，不能连累页面白屏）。
+ */
+
+const NOTE_DRAFT_KEY = 'kb.note_draft'
+const NOTE_KB_KEY = 'kb.note_kb'
+
+export interface NoteDraft {
+  title: string
+  body: string
+  savedAt?: number
+}
+
+export function getNoteDraft(): NoteDraft {
+  try {
+    const raw = localStorage.getItem(NOTE_DRAFT_KEY)
+    if (!raw) return { title: '', body: '' }
+    const parsed = JSON.parse(raw) as Partial<NoteDraft>
+    return { title: String(parsed.title ?? ''), body: String(parsed.body ?? ''), savedAt: Number(parsed.savedAt) || undefined }
+  } catch {
+    return { title: '', body: '' }
+  }
+}
+
+export function setNoteDraft(draft: NoteDraft): void {
+  try {
+    localStorage.setItem(NOTE_DRAFT_KEY, JSON.stringify({ ...draft, savedAt: Date.now() }))
+  } catch {
+    /* 存不下就算了：草稿是便利，不是承诺 */
+  }
+}
+
+export function clearNoteDraft(): void {
+  try {
+    localStorage.removeItem(NOTE_DRAFT_KEY)
+  } catch {
+    /* 同上 */
+  }
+}
+
+export function getLastNoteKbId(): string {
+  try {
+    return localStorage.getItem(NOTE_KB_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function setLastNoteKbId(kbId: string): void {
+  try {
+    localStorage.setItem(NOTE_KB_KEY, kbId)
+  } catch {
+    /* 同上 */
+  }
+}

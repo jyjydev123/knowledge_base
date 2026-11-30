@@ -54,6 +54,16 @@ def build_embeddings():
       dimensions  —— 百炼 v3/v4 与 OpenAI v3 系列支持，其余模型传了会 400；
       chunk_size  —— 批量条数。百炼上限 10，用 settings.EMBEDDING_BATCH_SIZE 覆盖
                      langchain 默认的 1000，否则 add_texts 一批就 400。
+      check_embedding_ctx_length=False —— **必须显式关掉**。langchain 默认 True，意思是
+                     "先把文本切成 token id 数组再发"（OpenAI 本体吃这个格式）；
+                     百炼/DashScope 兼容模式不吃，直接 400：
+                         BadRequestError: contents is neither str nor list of str.: input.contents
+                     这个 bug 的隐蔽之处在于它**同时**打死向量入库、语义检索和 pgvector 长期记忆
+                     （三处都走这一个 embeddings），而且失败被降级逻辑吞掉之后
+                     只剩"车道不可用"一句，看上去像没配 key。实测：库里 langchain_pg_embedding
+                     行数=0，而 embedding_ready 是 True。
+                     代价：关掉之后不再按 token 数切超长文本，靠我们自己的切块保证长度
+                     （chunker 的 chunk_size 就是干这个的）。
     """
     from langchain_openai import OpenAIEmbeddings
 
@@ -69,6 +79,7 @@ def build_embeddings():
         "api_key": settings.EMBEDDING_API_KEY,
         "timeout": settings.LLM_TIMEOUT_SECONDS,
         "chunk_size": max(1, settings.EMBEDDING_BATCH_SIZE),
+        "check_embedding_ctx_length": False,
     }
     if settings.EMBEDDING_BASE_URL:
         kwargs["openai_api_base"] = settings.EMBEDDING_BASE_URL

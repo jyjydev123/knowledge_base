@@ -172,6 +172,12 @@ export function describeRetrieval(retrieval?: RetrievalInfo): string {
     no_terms: '问题里提不出检索词',
     disabled: '检索已关闭',
   }
+  // 通读车道单独说：这时候"命中几条资料"是没有意义的数字，用户要知道的是读了哪一篇
+  if (retrieval.mode === 'doc_read') {
+    const dr = retrieval.document_read
+    const name = dr?.title ? `《${dr.title}》` : '整篇文档'
+    return `整篇通读 ${name} · ${dr?.chunks ?? 0} 块 / ${dr?.chars ?? 0} 字`
+  }
   const base = modeText[retrieval.mode] ?? retrieval.mode
   const hits = retrieval.hits ?? 0
   if (retrieval.fallback) return `${base}（向量车道不可用，已退回：${retrieval.fallback}）`

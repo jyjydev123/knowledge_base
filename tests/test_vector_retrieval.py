@@ -381,7 +381,20 @@ def test_向量排序稳定且每篇限流(run):
         _hit(many.chunks[2], "丙" * 40, 0.97, vector_score=0.97),
     ]
     limited = retrieval.rank_vector_hits(crowded, top_k=4)
-    assert len(limited) == retrieval.HITS_PER_DOCUMENT, "同一篇文档不能霸占整个参考资料"
+    # 只有一篇文档时候选就该全进（2026-11-28 改的配额口径：按候选里的文档数分摊，
+    # 而不是死的 2 —— 一个库一篇文档时"死 2"等于永远只看两块）。
+    assert len(limited) == 3, [item["score"] for item in limited]
+
+    # 候选是"甲篇 3 块 + 乙篇 1 块"：分摊后每篇上限 2，于是甲被压到 2、乙保留 1，
+    # 而不是甲把 4 个名额全占了 —— 这才是这条限流本来想做的事
+    second_doc = uuid.uuid4()
+    two_docs = crowded + [dict(crowded[0], chunk_id=uuid.uuid4(), document_id=second_doc)]
+    spread = retrieval.rank_vector_hits(two_docs, top_k=4)
+    counts: dict[str, int] = {}
+    for item in spread:
+        counts[str(item["document_id"])] = counts.get(str(item["document_id"]), 0) + 1
+    assert len(spread) == 3 and counts[str(many.chunks[0].document_id)] == 2, counts
+    assert counts[str(second_doc)] == 1
 
 
 def test_合并去重并标注both():
@@ -396,14 +409,18 @@ def test_合并去重并标注both():
     assert retrieval.effective_mode([{"chunk_id": a, "document_id": "d1", "lane": "vector"}]) == "vector"
 
 
-def test_合并也受每篇限流():
-    rows_vector = [
-        {"chunk_id": uuid.uuid4(), "document_id": "d1", "content": "x"}
-        for _ in range(3)
-    ]
+def test_合并的限额按文档数分摊():
+    """单篇（本项目最常见形态）给满名额；真的多篇并存时才互相挤 —— 见 per_document_cap"""
+    rows_vector = [{"chunk_id": uuid.uuid4(), "document_id": "d1", "content": "x"} for _ in range(3)]
     rows_keyword = [{"chunk_id": uuid.uuid4(), "document_id": "d1", "content": "y"}]
-    merged = retrieval.merge_lane_hits(rows_vector, rows_keyword, top_k=4)
-    assert len(merged) == retrieval.HITS_PER_DOCUMENT, "两路加起来也不能让一篇文档霸屏"
+    assert len(retrieval.merge_lane_hits(rows_vector, rows_keyword, top_k=4)) == 4
+
+    other = [{"chunk_id": uuid.uuid4(), "document_id": "d2", "content": "z"} for _ in range(3)]
+    merged = retrieval.merge_lane_hits(rows_vector, other, top_k=4)
+    counts = {hit["document_id"]: 0 for hit in merged}
+    for hit in merged:
+        counts[hit["document_id"]] += 1
+    assert set(counts) == {"d1", "d2"} and all(value == 2 for value in counts.values()), merged
 
 
 # --------------------------------------------------------------------------
@@ -515,4 +532,10 @@ def test_as_dict_把车道信息都带出去(run, monkeypatch):
     monkeypatch.setattr("app.rag.memory.save.get_document_vectorstore", lambda: store)
     found = run(lambda db: retrieval.retrieve("差旅报销", kb_ids=[seed.kb.id], db=db, lane="hybrid"))
     info = found.as_dict()
-    assert set(info) == {"mode", "lane", "terms", "candidates", "hits", "chars", "fallback"}
+    assert set(info) == {
+        "mode", "lane", "terms", "candidates", "hits", "chars", "fallback",
+        "document_read", "query_used",
+    }
+    # 通读车道与检索串都要能从 meta 里看见：排查"为什么召回脱靶"时这两个字段是第一个要看的东西
+    assert info["document_read"] is None
+    assert info["query_used"] == "差旅报销"

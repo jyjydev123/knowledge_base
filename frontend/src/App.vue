@@ -33,6 +33,7 @@ const AppInner = defineComponent({
 
     const tabs = [
       { name: 'kb', label: '知识库', to: { name: 'kb' } },
+      { name: 'note', label: '随手记', to: { name: 'note' } },
       { name: 'chat', label: '对话', to: { name: 'chat' } },
       { name: 'search', label: '搜索', to: { name: 'search' } },
       { name: 'me', label: '我的', to: { name: 'me' } },

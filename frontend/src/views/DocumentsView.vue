@@ -11,13 +11,13 @@
  * 所以这里的错误提示原样显示后端的 msg（413/400 都写清了原因）。
  */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NCollapse, NCollapseItem, NEmpty, NModal, NPagination, NSpin, NTag, useDialog, useMessage } from 'naive-ui'
-import { computed, ref } from 'vue'
+import { NAlert, NButton, NCollapse, NCollapseItem, NEmpty, NModal, NPagination, NSpin, NTag, useDialog, useMessage } from 'naive-ui'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { docApi, kbApi } from '@/api/endpoints'
 import { ApiError } from '@/api/client'
-import type { DocumentDetail, DocumentResponse } from '@/api/types'
+import type { DocumentDeleteOut, DocumentDetail, DocumentResponse } from '@/api/types'
 import StatusTag from '@/components/StatusTag.vue'
 import { formatBytes, formatTime, isBusy } from '@/utils/format'
 
@@ -133,20 +133,104 @@ async function download(row: DocumentResponse): Promise<void> {
   }
 }
 
+/** 后端把"清了什么"拆开返回（DocumentDeleteOut），这里只负责说成人话。
+ *  四个地方都要交代：记录、切块（外键级联，静默发生）、向量、data/ 里的原件。 */
+function purgeSummary(data: DocumentDeleteOut): string {
+  const parts = ['记录已删']
+  parts.push(data.chunks_removed > 0 ? `切块 ${data.chunks_removed} 个` : '切块 0 个')
+  parts.push(data.vectors_removed > 0 ? `向量 ${data.vectors_removed} 条` : '向量无需清')
+  if (data.file_removed) parts.push('原件已删')
+  else parts.push(data.file_note || '原件未动')
+  return `已清除：${parts.join(' · ')}`
+}
+
+const remove = useMutation({
+  mutationFn: (id: string) => docApi.remove(id),
+  onSuccess: (data, id) => {
+    message.success(purgeSummary(data))
+    alerted.delete(id)
+    refetchAll()
+  },
+  onError: (error) => message.error(error instanceof ApiError ? error.message : '删除失败'),
+})
+
 function confirmDelete(row: DocumentResponse): void {
   dialog.warning({
-    title: '删除文档',
-    content: `「${row.title}」的记录、切块、向量与磁盘文件都会删除。确定？`,
-    positiveText: '确定删除',
+    title: `清除「${row.title}」`,
+    content: '删除记录 + 切块 + 向量 + data/ 里的原件，不可撤销。确定？',
+    positiveText: '确定清除',
+    negativeText: '取消',
+    onPositiveClick: () => remove.mutate(row.id),
+  })
+}
+
+/* ---------------------------------------------------- 失败要主动说清楚 */
+
+const failedRows = computed(() => items.value.filter((row) => row.status === 'failed'))
+
+/** 已经弹过的文档 id。两件事必须分开：
+ *  - 库里**本来就有**的失败项：进页面只内联显示原因，绝不弹窗轰炸（否则每次进来都弹 N 个）；
+ *  - 用户**刚传/刚重解析**之后变成 failed 的：必须当场弹出，因为他在等结果。 */
+const alerted = new Set<string>()
+const seeded = ref(false)
+
+function explainFailure(row: DocumentResponse): void {
+  dialog.warning({
+    title: `解析失败：${row.title}`,
+    content: row.error_msg || '后端没给出原因（老数据），可以去文档详情看状态',
+    positiveText: '清除这条',
+    negativeText: '再解析一次',
+    onPositiveClick: () => remove.mutate(row.id),
+    onNegativeClick: () => reindex.mutate(row.id),
+  })
+}
+
+watch(items, (rows) => {
+  if (!rows.length) return
+  const failed = rows.filter((row) => row.status === 'failed')
+  if (!seeded.value) {
+    // 第一次拿到数据：把已存在的失败项登记掉，只做内联显示
+    failed.forEach((row) => alerted.add(row.id))
+    seeded.value = true
+    return
+  }
+  for (const row of failed) {
+    if (alerted.has(row.id)) continue
+    alerted.add(row.id)
+    explainFailure(row)
+  }
+})
+
+function purgeAllFailed(): void {
+  const rows = failedRows.value
+  if (!rows.length) return
+  const preview = rows.slice(0, 4).map((row) => row.title).join(' / ')
+  dialog.error({
+    title: `清除这 ${rows.length} 篇失败文档`,
+    content: `${preview}${rows.length > 4 ? ' …' : ''} —— 每篇都删记录 + 切块 + 向量 + data/ 原件，不可撤销。`,
+    positiveText: '全部清除',
     negativeText: '取消',
     onPositiveClick: async () => {
-      try {
-        await docApi.remove(row.id)
-        message.success('已删除')
-        refetchAll()
-      } catch (error) {
-        message.error(error instanceof ApiError ? error.message : '删除失败')
+      let chunks = 0
+      let vectors = 0
+      let files = 0
+      let failedCount = 0
+      for (const row of rows) {
+        try {
+          const data = await docApi.remove(row.id)
+          chunks += data.chunks_removed
+          vectors += data.vectors_removed
+          files += data.file_removed ? 1 : 0
+          alerted.delete(row.id)
+        } catch (error) {
+          failedCount += 1
+          message.error(`${row.title}：${error instanceof ApiError ? error.message : '删除失败'}`)
+        }
       }
+      if (failedCount < rows.length) {
+        message.success(`已清除 ${rows.length - failedCount} 篇：切块 ${chunks} 个 · 向量 ${vectors} 条 · 原件 ${files} 个`)
+      }
+      refetchAll()
     },
   })
 }
@@ -194,6 +278,22 @@ const summary = computed(() => {
       </div>
     </div>
 
+    <NAlert v-if="failedRows.length" type="error" :bordered="false" class="kb-failed">
+      <div class="kb-row" style="justify-content: space-between">
+        <strong>{{ failedRows.length }} 篇解析失败</strong>
+        <NButton size="tiny" type="error" ghost @click="purgeAllFailed">全部清除</NButton>
+      </div>
+      <ul class="kb-failed__list">
+        <li v-for="row in failedRows" :key="row.id">
+          <b>{{ row.title }}</b>
+          <span class="kb-muted"> · {{ row.error_msg || '后端没给原因（老数据）' }}</span>
+        </li>
+      </ul>
+      <div class="kb-muted">
+        「清除」会把记录、切块、向量和 <code>data/</code> 里的原件一起删掉；换文件后重新上传即可。
+      </div>
+    </NAlert>
+
     <div v-if="summary.length" class="kb-row" style="margin: 10px 2px">
       <NTag v-for="row in summary" :key="row.key" size="small" :bordered="false">{{ row.key }} · {{ row.value }}</NTag>
     </div>
@@ -220,8 +320,12 @@ const summary = computed(() => {
               <NButton v-if="row.status === 'failed' || row.status === 'indexed'" size="tiny" quaternary @click="reindex.mutate(row.id)">
                 重解析
               </NButton>
-              <NButton size="tiny" quaternary type="error" @click="confirmDelete(row)">删除</NButton>
+              <NButton size="tiny" quaternary type="error" @click="confirmDelete(row)">清除</NButton>
             </div>
+          </div>
+          <!-- failed 的原因必须摊在行里：手机上 hover 的 tooltip 根本点不出来 -->
+          <div v-if="row.status === 'failed'" class="doc__error">
+            {{ row.error_msg || '后端没给出失败原因（老数据），可以先清除再重新上传' }}
           </div>
         </div>
       </div>
@@ -255,6 +359,30 @@ const summary = computed(() => {
   flex-direction: column;
 }
 
+.kb-failed {
+  margin-top: 10px;
+}
+
+.kb-failed__list {
+  margin: 6px 0 8px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.doc__error {
+  flex-basis: 100%;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-left: 3px solid #d03050;
+  background: rgba(208, 48, 80, 0.06);
+  border-radius: 4px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #b02a44;
+  white-space: pre-line;
+}
+
 .kb-warn {
   margin-top: 10px;
   border-color: #f0c78a;
@@ -263,6 +391,7 @@ const summary = computed(() => {
 
 .doc {
   display: flex;
+  flex-wrap: wrap;            /* 失败原因那一块要占满第二行，不换行就挤到按钮右边 */
   gap: 10px;
   align-items: flex-start;
   justify-content: space-between;

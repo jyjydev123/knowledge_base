@@ -110,9 +110,13 @@ class Settings(BaseSettings):
     # 只做一件事：把一张图变成一段**可检索的文字**。产出直接交给 chunker，
     # 所以图片描述和 md/pdf 走同一套切块、同一张 chunks 表、同一个 pgvector ——
     # 刻意不新开"多模态检索"这条链路（检索层不用动，才有办法用 --kb 做权限范围）。
-    # key 默认复用百炼那把：text-embedding-v3 和 qwen-vl-max 在同一个兼容模式网关下，
+    # key 默认复用百炼那把：视觉模型和 text-embedding-v3 在同一个兼容模式网关下，
     # 已经配过 EMBEDDING_API_KEY 的项目不必再配第三把凭证。
-    VISION_MODEL: str = "qwen-vl-max"
+    # 模型名 2026-11-28 实测改过：本账号（sk-ws-… 工作空间 key）名下**没有** qwen-vl-max，
+    # 调它直接 404 Model not exist；`GET /models` 里能用的视觉类是
+    # qwen3-vl-plus / qwen-vl-ocr / qwen3.5-ocr，其中 qwen3-vl-plus 实测能逐字转录 + 描述，
+    # 所以默认走它。换账号时先查一次模型列表，别看文档抄（各家开通情况不一样）。
+    VISION_MODEL: str = "qwen3-vl-plus"
     VISION_API_KEY: str = Field(default="", validation_alias=AliasChoices("VISION_API_KEY", "DASHSCOPE_API_KEY"))
     VISION_BASE_URL: str = Field(
         default=DEFAULT_EMBEDDING_BASE_URL,
@@ -170,6 +174,15 @@ class Settings(BaseSettings):
     # 空文件（0 字节）默认拒收：它进库只会变成一条永远解析失败的记录
     UPLOAD_REJECT_EMPTY: bool = True
 
+    # ---------------- 文本质量闸门 ----------------
+    # 有些 PDF 的嵌入字体没有 ToUnicode 映射，pdfminer 只能拿到字形编码 → 提出来的全是乱码。
+    # 实测一本《C++ primer 中文版》2131 块，平均可疑字符率 53.7%（前 40 块里 36 块超 5%）。
+    # 这种内容进库的后果不是"答不上"，而是**更坏的三件事**：照常烧 embedding 配额、
+    # 污染检索候选（乱码块会挤掉真命中的块）、以及用户以为"知识库坏了"。
+    # 所以在切块之前判一次比例，超了就明确 failed，并写清是文件的锅（换文字版/OCR）。
+    # 0 = 关掉这道闸。
+    PARSE_GARBLED_MAX_RATIO: float = 0.15
+
     # ---------------- Redis（旁路缓存 cache-aside）----------------
     # 铁律：缓存只当**加速器**，永远不是数据源。连不上/超时/键没有，一律回源数据库，
     # 且**绝不因为缓存失败而让接口报错**（fail-open）。反过来，写操作必须先落库再删键，
@@ -202,8 +215,35 @@ class Settings(BaseSettings):
     # 前端联调时可以拿它对比「模型凭记忆答」和「凭资料答」的差别。
     CHAT_RETRIEVAL_ENABLED: bool = True
     CHAT_RETRIEVAL_TOP_K: int = 4          # 进 prompt 的资料块数（比 MEMORY_TOP_K 大一点：文档片段更碎）
-    CHAT_RETRIEVAL_MAX_CHARS: int = 4000   # 资料总长上限，超了从后往前丢，防止一个长块吃掉整个窗口
+    CHAT_RETRIEVAL_MAX_CHARS: int = 12000  # 资料总长上限，超了从后往前丢，防止一个长块吃掉整个窗口
     CHAT_SNIPPET_CHARS: int = 320          # 单块进 prompt 的截断长度（引用列表里也是这个）
+
+    # ---------------- 检索质量（2026-11-28 真机实测之后调的，别当"顺手改大"看）----------------
+    # 起因：问"这份 PDF 讲了什么"时，44 块的培养方案只有 **2 块 ×320 字 ≈ 4.5%** 进得了上下文，
+    # 模型于是诚实地回答"资料里没有"。不是模型笨，是喂给它的东西不够。
+    # 每篇文档最多贡献几块。0 = 按 top_k 自动算 max(2, top_k//2)。
+    # 原来固定 2 的坑：本项目最常见的形态是"一个库一篇文档"，固定 2 等于永远只看两块，
+    # 而那两块通常是标题页和第一段。
+    CHAT_HITS_PER_DOCUMENT: int = 0
+    # 全貌类问题（"这份方案有哪些课程/整体讲了什么"）走**整篇通读**车道，而不是 top-k 片段。
+    # 为什么必须单独一条：top-k 无论调到多大都回答不了"有哪些课程"——课程表散在 40 个块里，
+    # 而词面分数并不偏爱它们。代价是 token：所以只在命中问题特征、且整篇不超过下面字数时才走。
+    CHAT_DOC_READ_ENABLED: bool = True
+    # 通读预算。**这条数值是按真实文档定的**：那份《计算机科学与技术专业人才培养方案》
+    # 切块后总字数 25303，写 24000 的后果是"通读车道永远差一口气不触发"，
+    # 而症状看起来像"改了代码没生效"。40000 字 ≈ 4 万 token，DeepSeek 128k 窗口放得下，
+    # 一次全貌问题的输入成本约 0.04 元 —— 只在问题命中全貌特征时才花，细节问题走片段。
+    CHAT_DOC_READ_MAX_CHARS: int = 40000
+    # 候选块里有多少比例来自同一篇文档，才认为"这个问题指向这一篇"（0~1）。
+    # 为什么要这一道：通读的是哪一篇一旦选错，答案就从"有据"变成"张冠李戴"，
+    # 而那比少给几块资料严重得多。
+    CHAT_DOC_READ_MIN_SHARE: float = 0.6
+    # 通读时最多取多少块（防呆：一本被切成 5000 块的书即使字数侥幸没过上限也不该整篇喂）
+    CHAT_DOC_READ_MAX_CHUNKS: int = 800
+    # 追问里出现指代（"那本书/这些课程/上面提到的"）时，把上一轮用户问题并进检索串。
+    # 中文 2-gram 检索对"主要有什么课程需要另外那一本书"这种无实体问句几乎必然脱靶，
+    # 而历史里就有"培养方案"这个实体。**不用 LLM 改写**：省一次付费调用，且行为可测可解释。
+    CHAT_QUERY_MERGE_HISTORY: bool = True
     # ---------------- 检索车道 ----------------
     # keyword = 只在 DB 里做词面 ILIKE + 词频排序：不联网、不依赖 pgvector，永远可用
     # vector  = 只走 pgvector 语义召回（需要 EMBEDDING_API_KEY + PostgreSQL）
@@ -295,7 +335,7 @@ class Settings(BaseSettings):
             ("LLM_MODEL", "deepseek-chat"),
             ("EMBEDDING_MODEL", "text-embedding-v3"),
             ("EMBEDDING_BASE_URL", DEFAULT_EMBEDDING_BASE_URL),
-            ("VISION_MODEL", "qwen-vl-max"),
+            ("VISION_MODEL", "qwen3-vl-plus"),
             ("VISION_BASE_URL", DEFAULT_EMBEDDING_BASE_URL),
             ("MEMORY_DIR", "var/memory"),
             ("MEMORY_PG_COLLECTION", "long_term_memory"),

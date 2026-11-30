@@ -7,6 +7,7 @@
 """
 
 from app.api.v1.kbrouter import router as kb_router
+from app.services.process_document import data_root
 from tests.test_document_api import assert_envelope, upload, uploaded_files
 from tests.test_kb_share_api import account, share
 
@@ -215,7 +216,7 @@ def test_删库_连文档带磁盘一起收(client, logged_in, run, monkeypatch,
     # 磁盘和记录一起消失，不留孤儿
     assert uploaded_files(tmp_path, owner_id, kb_id) == []
     assert assert_envelope(detail(client, logged_in["headers"], kb_id), 404)
-    assert (tmp_path / "data" / str(owner_id)).exists()  # 只收库目录，用户目录本身不动
+    assert (tmp_path / data_root() / str(owner_id)).exists()  # 只收库目录，用户目录本身不动
 
 
 def test_删库_被授权人传到share目录的也收干净(client, run, monkeypatch, tmp_path):

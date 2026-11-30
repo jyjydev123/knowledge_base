@@ -25,11 +25,16 @@ from app.core.exceptions import (
     NotFoundError,
     ParamError,
 )
-from app.db.crud import document_crud
+from app.db.crud import chunk_crud, document_crud
 from app.db.models import DocStatus
 from app.schemas.common import ApiResponse, PageData, PageParams
-from app.schemas.document_schemas import DocumentDetail, DocumentResponse, DocumentStatusOut
-from app.services import file_types, kb_access, vision
+from app.schemas.document_schemas import (
+    DocumentDeleteOut,
+    DocumentDetail,
+    DocumentResponse,
+    DocumentStatusOut,
+)
+from app.services import file_types, kb_access, vector_index, vision
 from app.services.parsers.base import UnsupportedFormatError
 from app.services.process_document import (
     SAFE_EXT,
@@ -334,7 +339,7 @@ async def _cleanup_uploaded_file(kb_owner_id, uploader_id, kb_id, document_id: u
         pass
 
 
-@router.delete("/delete/{document_id}", response_model=ApiResponse[None], summary="删除文档")
+@router.delete("/delete/{document_id}", response_model=ApiResponse[DocumentDeleteOut], summary="删除文档")
 async def delete_document(
     document_id: Annotated[uuid.UUID, Path(description="文档ID，必须是 uuid")],
     current_user: CurrentUser,
@@ -382,12 +387,33 @@ async def delete_document(
     plan = _cleanup_plan(document, access.kb.owner_id)
     kb_id, ext = plan if plan else (None, None)
 
-    # e. 先删数据库
+    # e. 先数清切块（删完就数不到了，级联是静默发生的），再删数据库记录
+    chunks_before = await chunk_crud.count_document_chunks(document.id, db)
+    kb_id_for_stats = document.kb_id
     if not await document_crud.delete_document(document, db):
         raise ConflictError("删除失败，请稍后重试")
 
+    # e2. 向量。以前只有删库会清（kbrouter 那条），删单篇漏了 ——
+    #     症状不危险（向量车道召回后回表找不到就丢弃），但 langchain_pg_embedding
+    #     会一直攒指向已删切块的行，候选数虚高、体积白涨。
+    #     best-effort：向量是派生物，清不掉不该挡住已经成功的删除。
+    vectors_removed = await vector_index.remove_document_vectors([document_id])
+
+    def _out(file_removed: bool, file_note: str) -> DocumentDeleteOut:
+        return DocumentDeleteOut(
+            document_id=document_id,
+            kb_id=kb_id_for_stats,
+            chunks_removed=chunks_before,
+            vectors_removed=vectors_removed,
+            file_removed=file_removed,
+            file_note=file_note,
+        )
+
     if plan is None:
-        return ApiResponse.ok(msg="文档记录已删除（存储路径不合法，未清理磁盘文件）")
+        return ApiResponse.ok(
+            _out(False, "存储路径不合法，没碰磁盘（孤儿文件用 scripts/prune_data.py 对账）"),
+            msg="文档记录已删除（存储路径不合法，未清理磁盘文件）",
+        )
 
     # f. 再删磁盘文件
     try:
@@ -396,11 +422,17 @@ async def delete_document(
         )
         await run_in_threadpool(remove_kb_directories_if_empty, str(access.kb.owner_id), kb_id)
     except OSError:
-        return ApiResponse.ok(msg="文档记录已删除，但磁盘文件清理失败，请稍后重试")
+        return ApiResponse.ok(
+            _out(False, "磁盘文件清理失败，请稍后重试或用 prune_data.py 对账"),
+            msg="文档记录已删除，但磁盘文件清理失败，请稍后重试",
+        )
 
     if not removed:
-        return ApiResponse.ok(msg="文档已删除（磁盘文件不存在，可能已清理）")
-    return ApiResponse.ok(msg="文档已删除")
+        return ApiResponse.ok(
+            _out(False, "磁盘上没有这个文件（可能已经被清理过）"),
+            msg="文档已删除（磁盘文件不存在，可能已清理）",
+        )
+    return ApiResponse.ok(_out(True, ""), msg="文档已删除")
 
 
 @router.get("/detail", response_model=ApiResponse[DocumentDetail], summary="文档详情")

@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.crud import chat_crud
-from app.db.models import ChatSession
+from app.db.models import ChatRole, ChatSession
 from app.rag import chat as chat_service
 from app.rag import llm, retrieval
 from app.rag.generation import ActiveGeneration, get_registry
@@ -112,6 +112,39 @@ async def resolve_kb_scope(session: ChatSession, user_id: Any, db: AsyncSession)
     return await kb_access.accessible_kb_ids(user_id, db)
 
 
+# 指代词：这些词本身不是检索词，出现就意味着"这轮的问题依赖上一轮的实体"
+_ANAPHORA_HINTS = (
+    "它", "他们", "它们", "这本", "那份", "这个", "那个", "这些", "那些", "上面", "刚才",
+    "之前", "上一", "另外一", "另一", "其中", "还有", "别的", "其他", "该书", "此文", "该文档",
+)
+
+
+def looks_anaphoric(question: str) -> bool:
+    """这句问题需不需要拿上一轮来补实体（纯子串判断，别为此花一次模型调用）"""
+    text = (question or "").strip()
+    if not text:
+        return False
+    return any(hint in text for hint in _ANAPHORA_HINTS)
+
+
+async def _previous_question(session, user_id, question: str, db) -> str:
+    """上一轮的用户问题（本轮还没落库，所以表里最后一条 user 消息就是它）
+
+    只在当前这句有指代、且和上一句明显不是同一句时才返回。
+    返回值会被拼进检索串（见 retrieval.retrieve 的 history_query），
+    所以这里刻意只给**一句**：并更多轮等于把候选集撑爆，词频算分会把噪声顶上来。
+    """
+    if not settings.CHAT_QUERY_MERGE_HISTORY or not looks_anaphoric(question):
+        return ""
+    messages = await chat_crud.list_messages(session.id, user_id, db, limit=12)
+    for message in reversed(messages):
+        content = str(message.content or "").strip()
+        if message.role != ChatRole.USER or not content or content == question.strip():
+            continue
+        return content[:300]
+    return ""
+
+
 async def build_turn(
     session_id: Any,
     user_id: Any,
@@ -128,7 +161,10 @@ async def build_turn(
     found = retrieval.RetrievedContext()
     if settings.CHAT_RETRIEVAL_ENABLED:
         kb_ids = await resolve_kb_scope(session, user_id, db)
-        found = await retrieval.retrieve(question, kb_ids=kb_ids, db=db, top_k=top_k)
+        history_query = await _previous_question(session, user_id, question, db)
+        found = await retrieval.retrieve(
+            question, kb_ids=kb_ids, db=db, top_k=top_k, history_query=history_query
+        )
 
     context = await chat_service.load_context(
         session.id, user_id, question, db, documents_text=found.text, top_k=top_k

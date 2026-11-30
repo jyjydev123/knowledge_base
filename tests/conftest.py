@@ -17,6 +17,15 @@ os.environ.setdefault("LOG_TO_FILE", "False")
 # 上传接口默认会丢一个后台解析任务，而测试里全局引擎是**没建表的内存库**：
 # 任务跑了只会制造 "no such table" 噪声。索引逻辑用 process_document(session=...) 直接测。
 os.environ.setdefault("DOCUMENT_INDEX_ON_UPLOAD", "False")
+# 测试车道**不许把原件写进仓库的 data/**。上传那几组用例走的是真路径规则
+# （settings.DATA_DIR 默认 "data"），文件真写到工作区，而库是跑完就丢的临时 SQLite ——
+# 于是每跑一次全量 data/ 下就多几十个 data/{uuid}/{uuid}/* 孤儿（2026-11-28 实测一轮 15 个，
+# 详见 README「为什么 data/ 会莫名多出一堆 uuid 目录」）。现在整棵树挪到 data/test-run，
+# 会话结束由 _cleanup_scratch_dirs 连根删掉：data/ 重新只装用户真的上传过的原件。
+# 用 setdefault：外部（CI/本地）显式指定就听外部的，下面那个清理也有护栏，不会误删真目录。
+os.environ.setdefault("DATA_DIR", "data/test-run")
+# 同理：local 记忆车道的 JSONL 以前直接写进 var/memory/local/，跑完留一地 uuid 文件
+os.environ.setdefault("MEMORY_DIR", "var/test-memory")
 # 长期记忆的业务默认已经是 pgvector（唯一生产车道），但测试连的是临时 SQLite：
 # 走 pgvector 只会在第一次读写时撞一次"连不上"然后降级成不记，断言全是空，
 # 那等于把 68 条记忆用例变成"什么也没测"。所以测试车道显式钉在离线 self-test 后端 local。
@@ -34,6 +43,8 @@ os.environ.setdefault("REDIS_ENABLED", "False")
 # （需要"有 key"场景的用例自己在 monkeypatch 里造，不靠本机环境。）
 os.environ["LLM_API_KEY"] = ""
 os.environ["EMBEDDING_API_KEY"] = ""
+
+from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -61,6 +72,26 @@ def _create_tables(url: str) -> None:
 
 def _make_session_maker(engine):
     return async_sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _cleanup_scratch_dirs():
+    """会话结束把测试自己造的 data/test-run 与 var/test-memory 连根删掉
+
+    护栏：只认这两个**固定名字**。DATA_DIR/MEMORY_DIR 被外部改成别的路径时（setdefault 让外部赢）
+    这里直接跳过 —— 宁可留几个临时目录，也不能拿 rmtree 去赌用户的原件。
+    """
+    yield
+    import shutil
+
+    from app.core.config import settings
+
+    for raw, marker in ((settings.DATA_DIR, "test-run"), (settings.MEMORY_DIR, "test-memory")):
+        root = Path(str(raw or ""))
+        if root.name != marker:
+            continue
+        shutil.rmtree(root, ignore_errors=True)
+        print(f"\n[conftest] 已清理测试临时目录 {root}")
 
 
 @pytest.fixture()

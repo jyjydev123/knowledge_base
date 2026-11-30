@@ -44,6 +44,7 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/SharesView.vue'),
     meta: { title: '共享授权' },
   },
+  { path: '/note', name: 'note', component: () => import('@/views/NoteView.vue'), meta: { title: '随手记' } },
   { path: '/chat', name: 'chat', component: () => import('@/views/ChatView.vue'), meta: { title: '对话' } },
   {
     path: '/chat/:conversationId',

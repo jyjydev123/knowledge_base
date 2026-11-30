@@ -69,6 +69,23 @@ async def delete_document_chunks(document_id, db: AsyncSession) -> int:
     return int(result.rowcount or 0)
 
 
+async def purge_document_chunks(document: Document, db: AsyncSession) -> int:
+    """删掉这篇的全部切块，并把 documents 上的两个计数器**一起**归零，返回删了几个
+
+    为什么要绑在一个函数里（2026-11-28 真库实测踩过）：清无效切块的脚本只删了行，
+    结果 `documents.chunk_count` 还是 2131、`token_count` 365462、`kb.chunk_count` 也停在 2131，
+    而 chunks 表里一行都没有 —— 列表页/`/status`/检索三处数字互相打脸，
+    用户只能猜"到底是没索引上，还是索引了又丢了"。计数是切块行的派生物，
+    动行就必须动计数，所以这个不变式收在这里，不给调用方忘掉的机会。
+    """
+    result = await db.execute(delete(Chunk).where(Chunk.document_id == document.id))
+    document.chunk_count = 0
+    document.token_count = 0
+    await db.commit()
+    await db.refresh(document)
+    return int(result.rowcount or 0)
+
+
 async def count_document_chunks(document_id, db: AsyncSession) -> int:
     pk = _to_uuid(document_id)
     if pk is None:
@@ -87,6 +104,43 @@ async def list_document_chunks(document_id, db: AsyncSession, *, limit: int = 50
         select(Chunk).where(Chunk.document_id == pk).order_by(Chunk.seq).offset(offset).limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def document_text_size(document_id, db: AsyncSession) -> tuple[int, int]:
+    """这篇文档有多少块、正文总字数（(chunks, chars)）。给"整篇通读"车道决定要不要走
+
+    为什么单独查一次而不是把块全捞出来再 len()：一本 130 万字的书光是把正文读进内存
+    就要几秒，而这个判断只为了决定走哪条路，必须比它要判断的东西便宜。
+    """
+    pk = _to_uuid(document_id)
+    if pk is None:
+        return 0, 0
+    result = await db.execute(
+        select(func.count(), func.coalesce(func.sum(func.length(Chunk.content)), 0)).where(
+            Chunk.document_id == pk
+        )
+    )
+    row = result.one()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+async def list_documents_of_kb(kb_id, db: AsyncSession) -> list[tuple]:
+    """库内每篇文档的 (id, title, 块数, 字数)：让"通读车道"能挑出主导的那一篇"""
+    pk = _to_uuid(kb_id)
+    if pk is None:
+        return []
+    result = await db.execute(
+        select(
+            Document.id,
+            Document.title,
+            func.count(Chunk.id),
+            func.coalesce(func.sum(func.length(Chunk.content)), 0),
+        )
+        .join(Chunk, Chunk.document_id == Document.id, isouter=True)
+        .where(Document.kb_id == pk, Document.deleted_at.is_(None))
+        .group_by(Document.id, Document.title)
+    )
+    return [(row[0], row[1], int(row[2] or 0), int(row[3] or 0)) for row in result.all()]
 
 
 async def list_chunks_for_embedding(
@@ -235,6 +289,7 @@ __all__ = [
     "list_chunks_by_ids",
     "search_chunks",
     "delete_document_chunks",
+    "purge_document_chunks",
     "list_chunks_for_embedding",
     "list_document_chunks",
     "replace_document_chunks",

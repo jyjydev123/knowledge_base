@@ -163,9 +163,17 @@ def _invoke(data_url: str, *, hint: str = "") -> str:
             {"type": "image_url", "image_url": {"url": data_url}},
         ])])
     except Exception as exc:  # noqa: BLE001 —— 网络/额度/模型名错，对用户都是"这张图没读出来"
-        raise DocumentParseError(
-            f"视觉模型调用失败（{settings.VISION_MODEL}）：{type(exc).__name__}: {str(exc)[:180]}"
-        ) from exc
+        detail = f"{type(exc).__name__}: {str(exc)[:180]}"
+        # 模型名错是最常见也最好修的一种，单独补一句该怎么办（否则用户只能去猜）：
+        # 2026-11-28 实测的 404 就是 VISION_MODEL 填了账号没开通的 qwen-vl-max
+        if "Model not exist" in str(exc) or "ModelNotFound" in type(exc).__name__:
+            detail += (
+                f"：账号名下没有 {settings.VISION_MODEL}。用 "
+                "curl -H \"Authorization: Bearer $EMBEDDING_API_KEY\" <base_url>/models "
+                "看一下可用列表，把 .env 的 VISION_MODEL 换成列表里的视觉模型"
+                "（百炼 2026-11 实测可用：qwen3-vl-plus）"
+            )
+        raise DocumentParseError(f"视觉模型调用失败（{settings.VISION_MODEL}）：{detail[:400]}") from exc
     text = reply.content if isinstance(reply.content, str) else str(reply.content)
     text = str(text)
     if len(text) > 6000:            # 兜底截断：模型偶尔会开始写论文，超长文本会把切块撑爆

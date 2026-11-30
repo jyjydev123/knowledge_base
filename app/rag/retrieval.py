@@ -48,7 +48,32 @@ _ASCII_TERM = re.compile(r"[A-Za-z0-9_]{2,}")
 _CJK_RUN = re.compile(r"[一-鿿㐀-䶿]+")
 
 MAX_QUERY_TERMS = 12          # 送给 SQL 的词数（与 chunk_crud.search_chunks 的上限一致）
-HITS_PER_DOCUMENT = 2         # 同一篇文档最多贡献几块，避免一篇长文霸占整个参考资料
+HITS_PER_DOCUMENT = 2         # 每篇文档的**下限**配额（实际值见 per_document_cap）
+
+
+def count_documents(rows: list[dict]) -> int:
+    """候选里涉及几篇文档（至少算 1，免得后面除法）"""
+    keys = {str(hit.get("document_id") or "") for hit in rows}
+    keys.discard("")
+    keys.discard("None")
+    return max(1, len(keys))
+
+
+def per_document_cap(top_k: int, documents: int = 1) -> int:
+    """同一篇文档最多贡献几块 —— 按"候选里到底有几篇文档"分摊，而不是拍一个死数
+
+    以前这里是个死的 2，而且 2 在本项目最常见的形态下恰好是错的：一个库、一篇文档、
+    top_k=4 → 永远只有 2 块进 prompt，而那两块按词频排在最前面的通常是标题页和第一段。
+    反过来，库里躺着一本书 + 一份方案时，不做限流就会被书霸占全部引用。
+    所以正确形状是**分摊**：只有一篇就给它全部名额，篇数越多每篇越少，下限 2 块保底。
+
+        top_k=4：1 篇 → 4；2 篇 → 2；4 篇 → 2（下限）
+    """
+    configured = int(settings.CHAT_HITS_PER_DOCUMENT or 0)
+    if configured > 0:
+        return configured
+    share = -(-int(top_k) // max(1, int(documents)))      # 向上取整
+    return max(HITS_PER_DOCUMENT, share)
 SCORE_REPEAT_CAP = 5          # 同一个词出现 5 次以上不再加分，防止长块靠体量刷分
 VECTOR_CANDIDATE_MULTIPLIER = 2   # 向量多召回几倍候选：每篇限流 + 回表掉行之后还够凑满 top_k
 LANCES = ("keyword", "vector", "hybrid")
@@ -66,6 +91,8 @@ class RetrievedContext:
     terms: list[str] = field(default_factory=list)
     candidate_total: int = 0    # DB/向量库里命中的候选块数（截断前）
     fallback: str = ""          # 非空 = 向量车道不可用已退回关键词，这里带原因；空 = 没降级
+    document_read: dict[str, Any] | None = None   # 非空 = 这轮走的是"整篇通读"，这里说读了哪一篇
+    query_used: str = ""        # 实际拿去检索的串（追问时会被上一轮问题补全），排查召回脱靶用
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +103,8 @@ class RetrievedContext:
             "hits": len(self.sources),
             "chars": len(self.text),
             "fallback": self.fallback,
+            "document_read": self.document_read,
+            "query_used": self.query_used[:200],
         }
 
 
@@ -148,13 +177,14 @@ def rank_hits(hits: list[dict], terms: list[str], *, top_k: int) -> list[dict]:
         scored.append((value, index, hit))  # index 兜底：同分时保持 DB 返回顺序，结果可复现
     scored.sort(key=lambda item: (-item[0], item[1]))
 
+    cap = per_document_cap(top_k, count_documents(hits))
     picked: list[dict] = []
     per_document: dict[str, int] = {}
     for value, _index, hit in scored:
         if value <= 0:
             continue  # 一个词都没命中（只有标题命中过之类）就别进 prompt
         doc_key = str(hit.get("document_id"))
-        if per_document.get(doc_key, 0) >= HITS_PER_DOCUMENT:
+        if per_document.get(doc_key, 0) >= cap:
             continue
         per_document[doc_key] = per_document.get(doc_key, 0) + 1
         enriched = dict(hit)
@@ -207,6 +237,96 @@ def format_references(picked: list[dict], *, max_chars: int, snippet_chars: int)
             }
         )
     return "\n\n".join(blocks), sources
+
+
+# "全貌类"问题的特征串。命中才考虑整篇通读 —— 通读一篇文档是 3 万 token 级别的开销，
+# 不能因为"这个问题我拿不准"就默认走它；同时这些词也刻意**不**要求分词（子串命中即可）。
+DOC_READ_MARKERS = (
+    "有哪些", "都有哪", "有什么", "讲了什么", "说了什么", "写了什么", "包含哪些", "包括哪些",
+    "总结一下", "概括", "全文", "整篇", "整个", "全篇", "目录", "章节", "清单", "列出",
+    "都有哪些", "介绍一下", "整体", "主要内容", "讲了啥", "说了啥",
+)
+
+
+def wants_document_read(question: str) -> bool:
+    """是不是"整篇讲了什么/有哪些"这类全貌问题（纯子串匹配，不用模型判：那要多花一次付费调用）"""
+    text = (question or "").replace(" ", "")
+    return any(marker in text for marker in DOC_READ_MARKERS)
+
+
+def dominant_document(rows: list[dict]) -> tuple[str, int, float]:
+    """候选里出现最多的那篇文档 -> (document_id, 它的候选数, 占比)
+
+    为什么用候选而不是最终 picked 来算占比：picked 已经被"每篇配额"截过一轮，
+    用它算出来的占比天然是 1.0，等于没有判据。
+    """
+    counts: dict[str, int] = {}
+    for hit in rows:
+        key = str(hit.get("document_id") or "")
+        if not key or key == "None":
+            continue
+        counts[key] = counts.get(key, 0) + 1
+    if not counts:
+        return "", 0, 0.0
+    total = sum(counts.values())
+    doc_id = max(counts.items(), key=lambda item: (item[1], item[0]))[0]
+    return doc_id, counts[doc_id], counts[doc_id] / total
+
+
+def document_title_of(rows: list[dict], document_id: str) -> str:
+    for hit in rows:
+        if str(hit.get("document_id") or "") == document_id:
+            return str(hit.get("document_title") or hit.get("document_filename") or "")
+    return ""
+
+
+async def read_document(
+    document_id,
+    db: AsyncSession,
+    *,
+    title: str = "",
+    max_chars: int | None = None,
+    max_chunks: int | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """把整篇文档按原文顺序拼成"可读全文"，给全貌类问题用（None = 不该通读，照常走片段）
+
+    三个"不该通读"的条件，全都是**先便宜地判断、再决定要不要读**：
+      1. 整篇字数超过 CHAT_DOC_READ_MAX_CHARS —— 一本 130 万字的书塞不进一次请求；
+      2. 块数超过 CHAT_DOC_READ_MAX_CHUNKS —— 切得过碎通常意味着切块质量本身有问题；
+      3. 拼到中途发现预算不够 —— 直接放弃，**不给半篇**。
+      半篇比不给更危险：模型会把它当成全篇来回答"有哪些章节"，然后自信地漏掉后半部分。
+    """
+    # 参数给了就用给的（测试和调参都要能把预算真的压小），只有非正数才当"关掉这条路"
+    limit_chars = int(max_chars) if max_chars is not None else int(settings.CHAT_DOC_READ_MAX_CHARS)
+    limit_chunks = int(max_chunks) if max_chunks is not None else int(settings.CHAT_DOC_READ_MAX_CHUNKS)
+    if limit_chars <= 0 or limit_chunks <= 0:
+        return None
+
+    chunk_count, total_chars = await chunk_crud.document_text_size(document_id, db)
+    if not chunk_count or chunk_count > limit_chunks or total_chars > limit_chars:
+        return None
+
+    rows = await chunk_crud.list_document_chunks(document_id, db, limit=limit_chunks)
+    parts: list[str] = []
+    used = 0
+    for row in rows:
+        body = str(row.content or "").strip()
+        if not body:
+            continue
+        block = f"[第{row.page}页] {body}" if row.page else body
+        if parts and used + len(block) > limit_chars:
+            return None  # 中途不够：宁可回去走片段
+        parts.append(block)
+        used += len(block)
+    if not parts:
+        return None
+
+    header = (
+        f"【整篇资料·已通读】《{title or '文档'}》"
+        f"（{chunk_count} 块 / {total_chars} 字，按原文顺序完整提供，不是片段；引用时写「第N页」）"
+    )
+    info = {"document_id": str(document_id), "title": title, "chunks": chunk_count, "chars": used}
+    return header + "\n\n" + "\n\n".join(parts), info
 
 
 def vector_lane_block_reason() -> str:
@@ -317,11 +437,12 @@ def rank_vector_hits(hits: list[dict], *, top_k: int) -> list[dict]:
             int(item.get("seq") or 0),
         ),
     )
+    cap = per_document_cap(top_k, count_documents(hits))
     picked: list[dict] = []
     per_document: dict[str, int] = {}
     for hit in ordered:
         doc_key = str(hit.get("document_id"))
-        if per_document.get(doc_key, 0) >= HITS_PER_DOCUMENT:
+        if per_document.get(doc_key, 0) >= cap:
             continue
         per_document[doc_key] = per_document.get(doc_key, 0) + 1
         enriched = dict(hit)
@@ -355,12 +476,13 @@ def merge_lane_hits(vector_picked: list[dict], keyword_picked: list[dict], *, to
             elif merged[key].get("lane") != lane:
                 merged[key]["lane"] = "both"
 
+    cap = per_document_cap(top_k, count_documents(vector_picked + keyword_picked))
     picked: list[dict] = []
     per_document: dict[str, int] = {}
     for key in order:
         hit = merged[key]
         doc_key = str(hit.get("document_id"))
-        if per_document.get(doc_key, 0) >= HITS_PER_DOCUMENT:
+        if per_document.get(doc_key, 0) >= cap:
             continue
         per_document[doc_key] = per_document.get(doc_key, 0) + 1
         picked.append(hit)
@@ -388,8 +510,14 @@ async def retrieve(
     db: AsyncSession,
     top_k: int | None = None,
     lane: str | None = None,
+    history_query: str = "",
 ) -> RetrievedContext:
     """按可读库范围检索参考资料，走哪条车道由 settings.RETRIEVAL_LANE（或参数 lane）决定。
+
+    `history_query` 是上一轮的用户问题（由 app/rag/answer.py 判断该不该给）。
+    为什么不是"把整段历史都塞进检索串"：检索串越长，2-gram 词越多，SQL 里 OR 出去的
+    候选越宽，最后是按词频算分把噪声顶上来 —— 只补**上一轮那一句**就够解决指代，
+    再多就是拿精度换虚假的召回。
 
     返回永远是 RetrievedContext（可能是空的 text + mode 说明为什么空），**不抛异常**：
     检索没命中是常态，不该让一次问答失败；embedding 挂了是降级（fallback 字段），
@@ -408,12 +536,17 @@ async def retrieve(
         # 没有范围就是没有资料。"全库检索"这个默认值永远不该存在
         return RetrievedContext(mode="no_scope", lane=wanted)
 
-    terms = extract_terms(question)
+    # 追问里没实体（"那本 C++ 书讲了什么"）时，把上一轮的问题并进检索串。
+    # 向量车道同样用合并后的串：一次 embedding 调用，问的就是"这轮真正想问的事"。
+    search_text = question
+    if history_query and history_query.strip():
+        search_text = f"{history_query.strip()} {question.strip()}".strip()
+    terms = extract_terms(search_text)
     fallback = ""
 
     vector_rows: list[dict] = []
     if wanted in ("vector", "hybrid"):
-        vector_rows, fallback = await search_vectors(question, scope, db, limit=limit * VECTOR_CANDIDATE_MULTIPLIER)
+        vector_rows, fallback = await search_vectors(search_text, scope, db, limit=limit * VECTOR_CANDIDATE_MULTIPLIER)
 
     # 关键词车道什么时候跑：配置要它 / 混合车道（本来就两路都跑）/ 向量车道坏了要救场
     need_keyword = wanted in ("keyword", "hybrid") or bool(fallback)
@@ -441,14 +574,33 @@ async def retrieve(
         max_chars=settings.CHAT_RETRIEVAL_MAX_CHARS,
         snippet_chars=settings.CHAT_SNIPPET_CHARS,
     )
+
+    # 全貌类问题：条件都满足就换成"整篇通读"。任何一个条件不满足都保持片段结果 ——
+    # 这条车道是**增益路径**，不是新默认，宁可不读也不能读错文档。
+    document_read: dict[str, Any] | None = None
+    candidates = vector_rows + keyword_rows
+    if settings.CHAT_DOC_READ_ENABLED and candidates and wants_document_read(search_text):
+        doc_id, doc_hits, share = dominant_document(candidates)
+        if doc_id and share >= float(settings.CHAT_DOC_READ_MIN_SHARE):
+            outcome = await read_document(doc_id, db, title=document_title_of(candidates, doc_id))
+            if outcome is not None:
+                text, document_read = outcome
+                logger.info(
+                    "整篇通读车道 document_id=%s 块数=%s 字数=%s（候选占比 %.2f）",
+                    document_read["document_id"], document_read["chunks"], document_read["chars"], share,
+                )
+
+    mode = "doc_read" if document_read else (effective_mode(picked) if text else "none")
     return RetrievedContext(
         text=text,
         sources=sources,
-        mode=effective_mode(picked) if text else "none",
+        mode=mode,
         lane=wanted,
         terms=terms,
         candidate_total=len(vector_rows) + len(keyword_rows),
         fallback=fallback,
+        document_read=document_read,
+        query_used=search_text,
     )
 
 

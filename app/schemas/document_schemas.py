@@ -47,6 +47,27 @@ class DocumentDetail(DocumentResponse):
     chunk_total: int = Field(default=0, description="该文档共有多少块")
 
 
+class DocumentDeleteOut(BaseModel):
+    """删掉一篇文档**实际清了什么**（前端的「清除」要能说清去向，不能只回一句「已删除」）
+
+    为什么值得单独一个 schema：一篇文档相关的东西散在四个地方 ——
+    `documents` 记录、`chunks` 切块（外键级联）、`langchain_pg_embedding` 向量、
+    `data/{user}/{kb}/{doc}.md` 原件。用户点删除时最想知道的就是这四处各有没有清掉，
+    而 2026-11-28 之前**向量这一路是漏的**（只有删库那条清了），漏在这看不出来，
+    只会让向量表越攒越多指向已删切块的行。
+
+    `file_note` 是给人看的补充：路径不合法/文件本来就不在/磁盘清理失败，
+    三种情况都不算接口失败（记录已经删干净了），但必须说出来，否则运维只能去猜。
+    """
+
+    document_id: uuid.UUID
+    kb_id: uuid.UUID
+    chunks_removed: int = 0
+    vectors_removed: int = 0
+    file_removed: bool = False
+    file_note: str = ""
+
+
 class DocumentStatusOut(BaseModel):
     """知识库状态：解析进度 + 磁盘与数据库是否一致
 

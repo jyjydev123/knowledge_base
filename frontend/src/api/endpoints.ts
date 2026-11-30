@@ -18,6 +18,7 @@ import type {
   ChatHistoryOut,
   ChatOut,
   ChatStopOut,
+  DocumentDeleteOut,
   DocumentDetail,
   DocumentResponse,
   DocumentStatusOut,
@@ -124,7 +125,9 @@ export const docApi = {
 
   reindex: (documentId: string) => http.post<DocumentStatusOut>(`/documents/reindex/${documentId}`),
 
-  remove: (documentId: string) => http.del<null>(`/documents/delete/${documentId}`),
+  /** 删除是「清除相关的东西」那一颗按钮：记录 + 切块 + 向量 + data/ 原件，
+   *   返回体四处各自交代（DocumentDeleteOut），界面据此拼出人话提示。 */
+  remove: (documentId: string) => http.del<DocumentDeleteOut>(`/documents/delete/${documentId}`),
 
   download: (url: string, filename: string) => http.download(url, filename),
 }

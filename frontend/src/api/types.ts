@@ -58,6 +58,16 @@ export interface KbOut {
   updated_at?: string | null
 }
 
+/** 删除文档后**实际清掉了什么**：记录 / 切块 / 向量 / data/ 里的原件，四处各自交代 */
+export interface DocumentDeleteOut {
+  document_id: string
+  kb_id: string
+  chunks_removed: number
+  vectors_removed: number
+  file_removed: boolean
+  file_note: string
+}
+
 export interface KbDeleteOut {
   kb_id: string
   document_count: number
@@ -137,6 +147,14 @@ export interface SourceItem {
   snippet: string
 }
 
+/** 整篇通读车道命中了哪一篇（后端 document_read 非空 = 这轮读的是全文，不是片段） */
+export interface DocumentReadInfo {
+  document_id?: string
+  title?: string
+  chunks?: number
+  chars?: number
+}
+
 /** 一次检索的自述：mode 是"真正给出资料的那条车道"，lane 是"配置要求走的那条" */
 export interface RetrievalInfo {
   mode: string
@@ -146,6 +164,8 @@ export interface RetrievalInfo {
   hits?: number
   chars?: number
   fallback?: string
+  document_read?: DocumentReadInfo | null
+  query_used?: string
 }
 
 export interface ChatOut {

@@ -205,6 +205,34 @@ def _safe_document_path(file_path: str) -> str:
     return str(resolved)
 
 
+async def _fail_and_drop_chunks(document, message: str, db, chunk_crud, document_crud) -> int:
+    """"内容本身不可用"这类失败的统一出口：标 failed + 把旧切块和计数器一起清掉
+
+    为什么必须清切块（2026-11-28 实测的洞）：`chunk_crud.search_chunks` 只按
+    `Document.deleted_at` 过滤，**不看 status** —— 一篇已经 indexed 过的文档被重新解析、
+    这次被乱码闸门/空正文判死，如果留着旧切块，它就还在给知识库喂答案，
+    而列表上写着"失败"。用户看到的就是"明明失败了的文档还在答案里冒出来"。
+
+    反过来，**解析抛异常那条路不清**（见调用处注释）：那次可能只是 pypdf 抽风或文件被占用，
+    原件还是那份原件，一次失败不该顺手毁掉已经可用的索引。
+
+    清完还要 `refresh_kb_stats`：kb 上的 document_count/chunk_count 是文档计数的汇总，
+    不跟着动就会留下"库显示 2131 块、切块表 0 行"这种互相打脸的数字。
+    """
+    # 与 process_document 内部保持一致：模块级不引 models
+    from app.db.models import DocStatus
+
+    dropped = await chunk_crud.purge_document_chunks(document, db)
+    await document_crud.update_status(document, DocStatus.FAILED, db, error_msg=message[:500])
+    await document_crud.refresh_kb_stats(document.kb_id, db)
+    if dropped:
+        logger.warning(
+            "文档判死同时清掉旧切块 document_id=%s 删除=%d（检索只看 deleted_at，留着会继续喂答案）",
+            document.id, dropped,
+        )
+    return dropped
+
+
 async def process_document(document_id, *, session=None, force: bool = True) -> dict:
     """解析并入库一篇文档，返回 {"ok", "status", "chunks", "tokens", "reason"}
 
@@ -222,6 +250,7 @@ async def process_document(document_id, *, session=None, force: bool = True) -> 
     from app.db.crud import chunk_crud, document_crud, kb_crud
     from app.db.models import DocStatus
     from app.rag.memory.base import MemoryError  # noqa: F401  预留：向量化阶段会复用记忆层的错误类型
+    from app.services import text_metrics
     from app.services.chunker import chunk_parsed_document
     from app.services.parsers import registry
     from app.services.parsers.base import DocumentParseError
@@ -256,8 +285,29 @@ async def process_document(document_id, *, session=None, force: bool = True) -> 
 
         if parsed.is_empty():
             message = "没有可提取的正文（可能是扫描件，需要 OCR）"
-            await document_crud.update_status(document, DocStatus.FAILED, db, error_msg=message)
-            return {"ok": False, "status": DocStatus.FAILED, "chunks": 0, "tokens": 0, "reason": message}
+            dropped = await _fail_and_drop_chunks(document, message, db, chunk_crud, document_crud)
+            return {"ok": False, "status": DocStatus.FAILED, "chunks": 0, "tokens": 0,
+                    "reason": message, "dropped_chunks": dropped}
+
+        # 乱码闸门：字体映射坏了的 PDF 会"解析成功"但内容全是字形编码，
+        # 一路切块、入库、烧 embedding，最后表现成"知识库答不上"——锅看着像在检索这边。
+        # 所以在这就判掉，并且把该做什么写进 error_msg（换文字版 / 导出文本 / OCR）。
+        threshold = float(settings.PARSE_GARBLED_MAX_RATIO or 0)
+        if threshold > 0:
+            ratio = text_metrics.garbled_ratio(parsed.plain_text)
+            if ratio > threshold:
+                message = (
+                    f"提取到的文字里约 {ratio:.0%} 是异常字符：这份 PDF 的嵌入字体没有 ToUnicode 映射，"
+                    "抽出来的是字形编码而不是正文（不是扫描件，是编码问题）。"
+                    "请改用文字版 PDF、从 Word/网页另存为文本，或先做 OCR 再上传。"
+                )
+                logger.warning(
+                    "乱码闸门拦下 document_id=%s 可疑字符率=%.1f%%（阈值 %.0f%%）",
+                    document_id, ratio * 100, threshold * 100,
+                )
+                dropped = await _fail_and_drop_chunks(document, message, db, chunk_crud, document_crud)
+                return {"ok": False, "status": DocStatus.FAILED, "chunks": 0, "tokens": 0,
+                        "reason": message, "dropped_chunks": dropped}
 
         t_parse = time.perf_counter() - t_start
         t_chunked = time.perf_counter()
@@ -277,6 +327,10 @@ async def process_document(document_id, *, session=None, force: bool = True) -> 
         chunk_count, token_count = await chunk_crud.replace_document_chunks(document, pieces, db)
         await document_crud.set_chunk_stats(document, chunk_count, token_count, db)
         await document_crud.update_status(document, DocStatus.INDEXED, db, error_msg=None)
+        # 库上的汇总数（document_count/chunk_count/version）跟着重算：以前只有建库、删文档
+        # 那两个动作会刷新，索引成功却不动 —— 于是详情页写着 2131 块而切块表只有 44 行。
+        # 和 _fail_and_drop_chunks 用同一个出口，两边数字才可能一致。
+        await document_crud.refresh_kb_stats(document.kb_id, db)
         t_db = time.perf_counter() - t_wrote
         logger.info(
             "文档入库完成 document_id=%s chunks=%d tokens=%d 耗时 解析=%.2fs 切块=%.2fs 写库=%.2fs 合计=%.2fs",

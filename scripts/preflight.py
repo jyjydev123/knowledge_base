@@ -151,6 +151,24 @@ def build_checks() -> list[tuple[str, bool, str]]:
             ),
         ),
         (
+            '检索质量',
+            True,
+            f'top_k={settings.CHAT_RETRIEVAL_TOP_K} 预算={settings.CHAT_RETRIEVAL_MAX_CHARS}字 '
+            f'每篇配额={"自动分摊" if not settings.CHAT_HITS_PER_DOCUMENT else settings.CHAT_HITS_PER_DOCUMENT} '
+            f'通读={"开" if settings.CHAT_DOC_READ_ENABLED else "关"}/≤{settings.CHAT_DOC_READ_MAX_CHARS}字 '
+            f'追问补全={"开" if settings.CHAT_QUERY_MERGE_HISTORY else "关"}'
+            + ('  ⚠ 预算 4000 字这种老数值会把通读和长资料一起饿死，建议 ≥12000'
+               if settings.CHAT_RETRIEVAL_MAX_CHARS < 8000 else ''),
+        ),
+        (
+            '文本闸门',
+            settings.PARSE_GARBLED_MAX_RATIO > 0,
+            f'可疑字符率 >{settings.PARSE_GARBLED_MAX_RATIO:.0%} 判 failed'
+            + ('  ← 0=关闭，乱码 PDF 会一路入库（历史数据用 scripts/check_document_quality.py 扫）'
+               if settings.PARSE_GARBLED_MAX_RATIO <= 0 else '')
+            + '；历史文档另跑 scripts/check_document_quality.py',
+        ),
+        (
             '启动策略',
             True,
             f'DEBUG={settings.DEBUG}（环境变量名是 APP_DEBUG）'

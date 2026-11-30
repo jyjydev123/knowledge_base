@@ -180,7 +180,10 @@ data: {"status":200,"msg":"chunk","data":{"text":"你好"}}
 
 ## 5. CRUD / 数据库规范
 
-表一览：`users` / `tokens` / `knowledge_bases` / `documents` / `chunks`（`chat_history` 还没建）。
+表一览（9 张，真源 `app/db/models.py`）：`users` / `tokens` / `password_reset_codes` /
+`knowledge_bases` / `kb_shares` / `documents` / `chunks` / `chat_sessions` / `chat_messages`。
+外加 PGVector 自己建的 `langchain_pg_collection` / `langchain_pg_embedding`（不属于模型，
+`init_db.py --check` 会把它们报成「库里存在、模型里没有」，**这是正常的**）。
 
 - **表结构只有一个真源：`app/db/models.py`**。改完必须做两件事：
   ```bash
@@ -227,6 +230,20 @@ data: {"status":200,"msg":"chunk","data":{"text":"你好"}}
 - 鉴权链路固定四步：**有 header → JWT 能解析 → 用户存在 → token 未被吊销/过期**（见 `app/api/deps.py:get_current_user`）。
 - 让旧 token 失效的动作：登出删单条、改密/改邮箱删该用户全部（`token_crud.revoke_all_user_tokens`）、注销级联清除。
 - 密码只能 `get_password_hash` 入库；校验用 `verify_password`；日志/返回体禁止出现密码、`access_token`、`SECRET_KEY`。
+- **凭证类表只存"不可还原的形式"，但算法按熵选**：
+  `tokens.token_hash = sha256(JWT)`（JWT 自身熵够，快哈希够用）、
+  `password_reset_codes.code_hash = **bcrypt**(6 位数字)` —— 短码只有 10^6 种，
+  无盐快哈希拿到库几十毫秒就枚举回来了，所以必须带盐慢哈希。代价是**不能按哈希查行**
+  （同一个码每次哈希都不同），只能「按 account 找人 → 取他那条待用的码 → verify」。
+  两边都有理由，**别互相抄**。重置码同时要有 `expires_at` / `used_at` / `attempts`
+  （试错到顶即作废，计数**落库**，进程重启不归零），且**改密成功顺手作废同账号其它未用的码**
+  （用户是因为怀疑账号不安全才重置的）。同理"链接找不到了只能重新申请"：
+  能重发同一条就意味着库里可还原，那是更坏的取舍。
+- **匿名车道不能靠「报错」表达「查不到」**：`/user/forgot_password` 与 `/user/reset_password/verify`
+  没有登录态可言（用户正因为登不进去才用），依赖只负责查表（两条都用 `ResetAccount`，
+  查不到给 `None`），**由服务层把「不存在 / 已使用 / 已过期」收敛成同一句话**。
+  一旦这里返回 404 或给出不同文案，接口就变成账号枚举机 —— 用户名和邮箱都是唯一索引，撞库零成本。
+  同理：响应体里永远不出现验证码本身，码只进送达通道（日志 / 文件 / 邮件）。
 - `SECRET_KEY` 生产用随机值（`python -c "import secrets;print(secrets.token_urlsafe(48))"`）；生产 `APP_DEBUG=False`（为 True 时 500 会把异常细节回给客户端）；配置项一律带项目前缀语义 —— **别用裸 `DEBUG` 这种通用名**，本机 shell 里的 `DEBUG=release` 就能把应用炸掉、`CORS_ORIGINS` 收敛成具体域名。
 - **向量库的 metadata 只能用来缩小召回，不能用来授权**。过滤条件按 `kb_id ∈ 可读库`，
   **绝不按当前 `user_id` 过滤**：向量里那个 `user_id` 是文档的 owner（库主人），
@@ -285,6 +302,10 @@ data: {"status":200,"msg":"chunk","data":{"text":"你好"}}
   同理，**默认值必须是"最保守但必定可用"的那条**：`RETRIEVAL_LANE` 默认 `keyword`，
   填了 key 也不会悄悄改变线上行为 —— 开关的默认值改变行为，等于把故障埋进别人的提交里。
 - `.env` 永不提交（`.gitignore` 已含）；`Settings` 允许空值回退默认，保证「没配数据库也能 import 起服务/生成文档」。
+- **日志只在 `app/core/logging_conf.py` 配置一次**（`setup_logging()` 幂等）。别在任何模块里再写
+  `basicConfig` / `dictConfig` / 自建 handler —— 那正是「同一个请求打两遍、两种时间戳格式」的来源。
+  要新加一路输出就改这里；`uvicorn` / `sqlalchemy` 那几个 logger 的自带 handler 已被清空交给 root，
+  其中 `sqlalchemy` 父 logger 必须留在 `WARNING`（设成 INFO 会把 ORM 内部几百行倒出来）。
 
 ## 8. 代码风格
 
@@ -344,16 +365,25 @@ data: {"status":200,"msg":"chunk","data":{"text":"你好"}}
 | --- | --- | --- |
 | `userrouter.py` | `POST /update·/delete·/reset_password` 非 REST | 历史遗留，保留兼容；新模块用 REST（`/documents` 已在用 `DELETE`） |
 | `documentrouter.py` | `GET /detail`、`GET /status` 用 query 参数、`DELETE /delete/{id}` 路径重复动词 | 历史遗留，暂不改（改了前端要跟着动）；新模块一律 REST |
-| `kbrouter.py`、`documentrouter.py`、`searchrouter.py` | **M0 已补**：33 条端点全部实现（知识库 5 + 授权 3 + 文档 8 + 对话 8 + 用户 8 + 搜索 1） | 建库/删库从此有 HTTP 途径，前端不再需要脚本建库 |
+| `kbrouter.py`、`documentrouter.py`、`searchrouter.py` | **M0 已补**：35 条端点全部实现（知识库 5 + 授权 3 + 文档 8 + 对话 8 + 用户 **10** + 搜索 1） | 建库/删库从此有 HTTP 途径，前端不再需要脚本建库 |
 | `kbrouter.py` 路由顺序 | `DELETE /kb/{kb_id}` 必须排在 `DELETE /kb/share` **之后**（FastAPI 按注册顺序匹配，`share` 会被当 uuid → 422） | 有防回归测试钉住；新增 `/kb/xxx` 静态 DELETE 都要写在它前面 |
 | 上传体积上限 | 已是配置项 `UPLOAD_MAX_SIZE_MB` / `IMAGE_MAX_SIZE_MB`（原 20MB 路由常量去掉） | 模块级 `MAX_UPLOAD_BYTES` 保留为生效值（测试靠 monkeypatch 它触发 413）；改 .env 后需重启进程才生效 |
+| 文本质量闸门 | `PARSE_GARBLED_MAX_RATIO`（默认 0.15）在切块前判，乱码 PDF 直接 failed；历史数据用 `scripts/check_document_quality.py` 扫 | 判定用「允许清单」（ASCII / 拉丁扩展 / CJK / 标点 / 表格框线）而不是黑名单：字形编码会随机落进阿拉伯文、佉卢文这类不该出现的区块，黑名单永远列不全 |
 | 图片车道 | `POST /documents/image/upload` 存得下/取得回/能删；视觉车道就绪时 `pending → indexed`（图片 → 描述 → **与 pdf 同一条切块链路**：`services/vision.py` + `parsers/image.py`），没配 key 时维持 `stored` 只存档 | 原图直接问答（B 路线）仍要等多模态 LLM（TODO §7.5） |
 | `MEMORY_BACKEND` | 默认已是 `pgvector`，且 pgvector 连不上**不再自动退 local**（明确不记 + `/health` 给原因）；测试车道靠 conftest 显式钉 `local` | 短期窗口的真源在 `chat_sessions/chat_messages`，但**进程重启后的窗口重建还没做**（TODO §3） |
 | Redis 旁路缓存 | 只缓存 users 单行身份；`/health` 的 `cache` 一节如实报 `client_ready`/`last_ok`/`circuit_open`（懒连接，构造成功≠能用）；失败拉闸 10 秒，半开自动重试 | 多 worker 天然共享；`/stop` 那种进程内状态仍是 TODO §3；限流/登录锁定也复用这套（别再引 slowapi） |
 | `app/services/process_document.py` | 路径唯一来源 `document_storage_path()`；落盘/删除/列目录都带 `kb_id`，同步 IO 一律由路由 `run_in_threadpool` 调 | M2 的解析/切块也放这里，别在路由里写文件操作 |
 | `app/services/kb_access.py` | 权限矩阵与越权语义的唯一实现处 | 新增资源（会话、导出、批量操作）先接它，别自己判 owner_id |
 | `app/services/process_document.py` | 解析→切块→入库的编排在 `process_document()`，由 `/upload` 的后台任务调用（`DOCUMENT_INDEX_ON_UPLOAD` 可关） | 失败重跑入口还没有：M2 补 `POST /documents/reindex/{id}`，并处理重启时停在 parsing/chunking 的文档 |
-| `main.py` | 无日志、无请求 ID、无 429 限流 | P1 工程化补齐 |
+| 切块与计数 | 删切块**必须**走 `chunk_crud.purge_document_chunks`（行 + `documents.chunk_count/token_count` 一起归零），并且收尾调 `document_crud.refresh_kb_stats` | 计数是切块行的派生物。2026-11-28 真库实测：清无效切块的脚本只删行，于是留下 failed + 0 行 + 列表写 2131 块 + kb 汇总 2131 的四重打脸；而检索只看 `deleted_at` 不看 `status`，被闸门判死的文档如果留着旧切块还在给答案喂料 |
+| 模型名按账号开通 | 百炼/DashScope 的模型名**别照文档抄**，先 `GET <base_url>/models` 查本账号可用的 | `qwen-vl-max` 在工作空间 key 名下 404 Model not exist（100 万种错法里最常见的一种：文档写的是旗舰模型，账号开的是 qwen3-vl 系列）。现在默认 `qwen3-vl-plus`，且 404 时 error_msg 会教怎么查 |
+| 删一篇文档 | 要清**四个地方**：`documents` 记录、`chunks`（外键级联）、`langchain_pg_embedding` 向量、`data/` 原件；返回体 `DocumentDeleteOut` 逐项说清 | 2026-11-28 实测漏了向量（只有删库那条路径清了）。后果不危险但很脏：向量表一直攒指向已删切块的行，候选数虚高，而且上传/重解析都不会写向量，所以没人会顺手把它补回来 —— 「清干净」必须写在删除这条路上 |
+| 测试车道的位置 | 用例里**不许写死 `"data"`**，一律现取 `data_root()`/`share_root()`（`tests/conftest.py` 把 `DATA_DIR` 指到 `data/test-run`、`MEMORY_DIR` 指到 `var/test-memory`，会话结束连根删）| 写死就会在用例里扫不到应用真正落盘的位置——这条第一次落地时炸了 30 条用例，原因全是 helper 里硬编码 `tmp_path / "data"` |
+| 长期记忆归属 | 删除用户时**必须显式清长期记忆**（`app/api/v1/userrouter.py:_clear_long_term_memory`）| `langchain_pg_embedding` 是 langchain 建的表，到 `users` **没有外键**，`ON DELETE CASCADE` 管不到它；local 车道同理（`var/memory/local/{user_id}.jsonl` 是文件）。不写这一段就是"人注销了、库里还留着这个人的原话"。best-effort：清失败只 warning，**不能**让已提交的注销回不去 |
+| 向量车道 | `langchain_openai.OpenAIEmbeddings` **必须** `check_embedding_ctx_length=False`（`app/rag/memory/save.py`）| 默认 True 时它把文本切成 token id 数组再发：OpenAI 本体吃，百炼兼容模式 400。而我们的降级逻辑会把这次失败咽掉、只写 `fallback`，于是症状变成「向量检索好像没生效但也不报错」、`langchain_pg_embedding` 一直是 0 行。这一处同时管着向量入库、语义检索和 pgvector 长期记忆 |
+| 检索配额与通读车道 | 每篇配额改成 `per_document_cap(top_k, 候选里的文档数)` 分摊；全貌类问题走 `mode=doc_read` 整篇通读 | 一个库一篇文档是最常见形态，死配额 2 等于永远只喂两块；通读只在「预算够 + 候选集中在同一篇 + 问句命中全貌特征」时才走，且超预算就整条放弃——半篇会让模型自信地漏掉后半部分 |
+| `main.py` | **已补（2026-11-28）**：`logging_conf.setup_logging()` 统一日志、`RequestIdMiddleware` 发/复用 `X-Request-ID`、500 落 traceback 且响应体回 `data.trace_id`；429 由 `RateLimitError` + `cache.incr` 落地（忘记密码先用上） | 登录失败锁定复用同一套计数器，别再引 slowapi |
+| ⚠️ `@app.exception_handler(Exception)` 的**位置** | 它跑在 Starlette `ServerErrorMiddleware` 里，比 `RequestIdMiddleware` **更外层**：异常冒泡时中间件的 `finally` 已经 reset 过 ContextVar，而 500 的响应也是它直接 `send` 的（不经过我的 `send_wrapper`）。直接读 ContextVar 会得到 `"-"`、响应头也缺 `X-Request-ID` | 处理器里从 `request.state.request_id` 取回、重新绑定后再打日志，并自己把响应头补上（`app/main.py` 已这么做，`tests/test_logging_conf.py` 钉住）。别把 request_id 只放在 ContextVar 里就以为各处都能拿到 |
 | `app/rag/generation.py` | `/stop` 靠进程内注册表，多 worker 之间不共享（键按 user+会话，超时会自愈顶掉僵尸键） | M9 换 Redis 广播或按会话做粘性连接；现在别把它当分布式能力 |
 | `app/rag/retrieval.py` | 三条车道都已实现（keyword / vector / hybrid），**默认还是 keyword**：向量车道至今没连真库跑过一次 | 建完库 + 填 key 后 `scripts/index_documents.py --all`，再 `--kb <id> --query 某问题 --lane vector` 验收，然后才把 `RETRIEVAL_LANE` 切过去 |
 | `EMBEDDING_*`（百炼） | 单请求最多 10 条文本；兼容模式**没有稀疏向量** | 批量靠 `OpenAIEmbeddings.chunk_size=10` 兜住（`build_embeddings` 里显式传），别再自己拼 batch；"混合检索"= 向量 + 关键词两路按 chunk_id 合并，不要去找 pgvector 的 sparse |
@@ -367,6 +397,8 @@ data: {"status":200,"msg":"chunk","data":{"text":"你好"}}
 
 结论：**Vue 3 + Vite + TypeScript，打包成手机 App 走 Capacitor 壳（WebView）**。
 2026-11-14 定的；**2026-11-26 前端第一版落地**（`frontend/src/`：api 层 4 个文件 + 6 个页面 + 4 个组件，
+2026-11-28 又加了两页：**重置密码**（匿名两步，验证码）与**随手记**（写 Markdown 一键入库，
+复用 `POST /documents/upload`，不新增接口 —— 见 README「随手记」一节），
 `npm run build` 与 `vue-tsc` 全绿）。待办清单在 `TODO.md` §4/§5，这里只留判定依据，避免以后重新论证一遍。
 
 前端自己的分层规矩（和后端同构，别把逻辑写进 .vue 里）：

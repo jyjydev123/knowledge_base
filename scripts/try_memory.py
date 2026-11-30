@@ -35,7 +35,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="记忆层自检")
     parser.add_argument("--user", default="demo_user")
     parser.add_argument("--conversation", default="demo_conv")
-    parser.add_argument("--dir", default="data/memory/try")
+    parser.add_argument(
+        "--dir",
+        default=str(Path(settings.MEMORY_DIR or "var/memory") / "try"),
+        help="自检用的本地记忆目录（默认在 var/ 下，别写进 data/：那是知识库原件的地方）",
+    )
     parser.add_argument("--max-turns", type=int, default=1, help="窗口保留几轮（调小更容易看到压缩）")
     parser.add_argument("--token-budget", type=int, default=200)
     parser.add_argument("--documents", default="", help="模拟检索到的参考资料")

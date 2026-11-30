@@ -7,8 +7,8 @@
 
 | 层 | 跑法 | 覆盖 | 不覆盖 |
 | --- | --- | --- | --- |
-| **L1 自动化**（本文件） | `.venv/bin/python -m pytest` | 路由/鉴权/权限/状态机/切块/检索逻辑/缓存/SSE 分帧/解析器/视觉车道，5 个 router 的 33 条端点 | 真 PG 的 `FOR UPDATE`、pgvector 相似度、真实模型输出质量、浏览器/手机 |
-| **L2 集成验收** | `docs/TESTPLAN.md` §1.1–§1.9 手工打勾 | 真 PostgreSQL + pgvector + 百炼 embedding + 百炼 qwen-vl + Redis | 真机 UI |
+| **L1 自动化**（本文件） | `.venv/bin/python -m pytest` | 路由/鉴权/权限/状态机/切块/检索逻辑/缓存/SSE 分帧/解析器/视觉车道/忘记密码/日志层，5 个 router 的 35 条端点 | 真 PG 的 `FOR UPDATE`、pgvector 相似度、真实模型输出质量、浏览器/手机 |
+| **L2 集成验收** | `docs/TESTPLAN.md` §1.1–§1.11 手工打勾 | 真 PostgreSQL + pgvector + 百炼 embedding + 百炼 qwen-vl + Redis | 真机 UI |
 | **L3 端到端** | `docs/TESTPLAN.md` §1.6/§1.10（浏览器 + 手机） | 前端全链路、流式手感、手机壳 | —— |
 
 ## 2. 怎么跑
@@ -38,10 +38,11 @@
 | 钉子 | 值 | 为什么 |
 | --- | --- | --- |
 | `DATABASE_URL` | `sqlite+aiosqlite:///:memory:`（每条用例一个临时库文件） | 不依赖本机装没装 PG |
-| `SQL_ECHO` | `False` | 否则日志被 SQL 淹掉 |
+| `SQL_ECHO` | `False` | 否则日志被 SQL 淹掉（日志层现在会把 echo 收进同一套 formatter，所以它也不再是"只有 SQL 能看见、别的 INFO 看不见"那种误导） |
 | `DOCUMENT_INDEX_ON_UPLOAD` | `False` | 测试里全局引擎是没建表的内存库，后台任务只会制造 `no such table` 噪声；索引逻辑用 `process_document(session=...)` 直接测 |
 | `MEMORY_BACKEND` | `local` | pgvector 车道在测试里连不上，会自动"不记"，68 条记忆用例就变成"什么也没测"。**这个选择必须是显式的**（生产上 pgvector 连不上不许偷偷退 local，代码里正是这么定的） |
 | `REDIS_ENABLED` | `False` | 本机可能装也可能没装 Redis；靠外部服务状态的测试比没写更糟。缓存行为在 `tests/test_cache_user.py` 用假客户端显式测 |
+| `RESET_DELIVERY`（用例内 autouse 改成 `file` + 临时目录） | `file` | 忘记密码的测试**绝不出网**：链接落到 `tmp_path/reset/*.txt`，用例从文件里把 token 抠出来走完整个改密闭环；`console` 通道另有一条用例单独验日志内容 |
 | **`LLM_API_KEY` / `EMBEDDING_API_KEY`** | **硬置空**（不是 `setdefault`） | 2026-11-26 踩的坑：`.env` 一旦填了真 key，"没配 key 就该明确报错"的用例变成 DID NOT RAISE，而短期记忆折叠那条会**真的联网调 DeepSeek**，摘要内容随机 → 断言随机失败 + 烧配额。环境变量优先级高于 `.env` 文件，空串能压住 |
 
 需要"有 key"场景的用例，自己在用例里 `monkeypatch.setattr(settings, ...)` 造，不靠本机环境。

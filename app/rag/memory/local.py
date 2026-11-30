@@ -19,6 +19,7 @@ import threading
 from collections.abc import Sequence
 from pathlib import Path
 
+from app.core.config import settings
 from app.rag.memory.base import MemoryBackend, MemoryItem, safe_segment
 
 LOCAL_EMBEDDING_DIMS = 512  # 词面向量的维度，和真 embedding 维度无关，别和 EMBEDDING_DIMS 混
@@ -79,7 +80,7 @@ def lexical_similarity(query_vector: dict[int, float], doc_vector: dict[int, flo
 
 
 class LocalJsonBackend(MemoryBackend):
-    """每个用户一个 JSONL 文件：data/memory/local/{user_id}.jsonl
+    """每个用户一个 JSONL 文件：var/memory/local/{user_id}.jsonl
 
     - 读：首次访问某用户时整份载入内存，之后命中缓存（单机 dev 规模无所谓）
     - 写：追加语义但整份重写，保证 prune/delete 之后的文件是干净的
@@ -92,11 +93,14 @@ class LocalJsonBackend(MemoryBackend):
 
     def __init__(
         self,
-        root: str | Path = "data/memory/local",
+        root: str | Path | None = None,   # None = settings.MEMORY_DIR/local（派生物一律在 var/ 下）
         dedupe_threshold: float = 0.95,
         dims: int = LOCAL_EMBEDDING_DIMS,
     ) -> None:
-        self.root = Path(root)
+        # 默认路径来自配置而不是写死字符串：MEMORY_DIR 早就改成 var/memory 了，
+        # 但这个类的默认值还留着 data/memory —— 结果跑一次 local 车道的自检就往**知识库目录**
+        # 里写 jsonl，prune_data.py 一统计全是"孤儿文件"（本次 data/ 目录变脏的来源之一）。
+        self.root = Path(root) if root else Path(settings.MEMORY_DIR or "var/memory") / "local"
         self.dedupe_threshold = dedupe_threshold
         self.dims = dims
         self._cache: dict[str, tuple[list[MemoryItem], list[dict[int, float]]]] = {}

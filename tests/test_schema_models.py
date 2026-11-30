@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.db.models import Chunk, DocStatus, Document, KbVisibility, KnowledgeBase, User, UserRole
+from app.services.process_document import data_root
 
 
 def _u(value) -> uuid.UUID:
@@ -47,8 +48,8 @@ async def _add_doc(session, kb_id, owner_id, filename="a.md", file_hash=None, **
     )
     session.add(doc)
     await session.commit()
-    # 约定：data/{user_id}/{kb_id}/{document_id}.{ext}
-    doc.file_path = f"data/{owner_id}/{doc.kb_id}/{doc.id}.md"
+    # 约定：{root}/{user_id}/{kb_id}/{document_id}.{ext}（根目录现取，测试车道指到 data/test-run）
+    doc.file_path = f"{data_root()}/{owner_id}/{doc.kb_id}/{doc.id}.md"
     await session.commit()
     await session.refresh(doc)
     return doc

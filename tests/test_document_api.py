@@ -8,7 +8,7 @@ from sqlalchemy import select as sa_select
 import app.api.v1.documentrouter as documentrouter
 from app.db.crud import document_crud
 from app.db.models import Chunk, Document, KnowledgeBase
-from app.services.process_document import delete_document_file
+from app.services.process_document import data_root, delete_document_file, share_root
 from tests.test_schema_models import _add_doc, _add_kb, _u  # 复用建数据的辅助函数
 
 
@@ -111,8 +111,12 @@ def test_pagination(client, logged_in, run):
 
 # ---------------- DELETE /documents/delete/{document_id} ----------------
 def canonical_file_path(user_id: str, kb_id: str, document_id) -> str:
-    """document_storage_path 的「库主人自己上传」分支：data/{owner}/{kb_id}/{doc_id}.md"""
-    return f"data/{user_id}/{kb_id}/{document_id}.md"
+    """document_storage_path 的「库主人自己上传」分支：{root}/{owner}/{kb_id}/{doc_id}.md
+
+    根目录一律现取 data_root()：测试车道把它指到 data/test-run（见 tests/conftest.py），
+    写死 "data" 就会在用例里扫不到应用真正落盘的位置。
+    """
+    return f"{data_root()}/{user_id}/{kb_id}/{document_id}.md"
 
 
 # 语义更清楚的别名（上传者就是库主人时用它）
@@ -120,8 +124,8 @@ own_file_path = canonical_file_path
 
 
 def share_file_path(kb_id, document_id) -> str:
-    """document_storage_path 的「被授权人上传」分支：data/share/{kb_id}/{doc_id}.md"""
-    return f"data/share/{kb_id}/{document_id}.md"
+    """document_storage_path 的「被授权人上传」分支：{root}/share/{kb_id}/{doc_id}.md"""
+    return f"{share_root()}/{kb_id}/{document_id}.md"
 
 
 def seed_document_with_file(run, logged_in, monkeypatch, tmp_path, *, file_path=None, with_file=True, chunks=2):
@@ -159,7 +163,14 @@ def test_delete_removes_record_chunks_and_file(client, logged_in, run, monkeypat
     resp = client.delete(f"/api/v1/documents/delete/{doc_id}", headers=logged_in["headers"])
     body = assert_envelope(resp, 200)
     assert body["msg"] == "文档已删除"
-    assert body["data"] is None
+    # data 现在带"清了什么"：切块数（级联是静默的）+ 向量 + 文件，前端的清除提示全靠它
+    data = body["data"]
+    assert data["document_id"] == doc_id and data["kb_id"] == kb_id
+    assert data["chunks_removed"] == 2                 # seed 里造了 2 块
+    assert data["file_removed"] is True and data["file_note"] == ""
+    # 测试车道没有 embedding key，向量清理是 best-effort → 0（不是失败）。
+    # "确实被调用了"由下面 test_delete_single_document_also_clears_vectors 用假实现钉住。
+    assert data["vectors_removed"] == 0
 
     # 文件、记录、chunk 都没了
     assert not on_disk.exists()
@@ -175,6 +186,32 @@ def test_delete_removes_record_chunks_and_file(client, logged_in, run, monkeypat
     assert (chunks_left, version, doc_count, chunk_count) == (0, 2, 0, 0)
 
 
+def test_delete_single_document_also_clears_vectors(client, logged_in, run, monkeypatch, tmp_path):
+    """删单篇文档必须连向量一起清
+
+    以前只有删库那条路径清了（kbrouter），删单篇漏了：记录、切块、文件都走了，
+    `langchain_pg_embedding` 里那批指向已删切块的行留着 —— 危险度不高（回表找不到就丢弃），
+    但向量表会一直白涨，而且候选数、健康检查的口径都对不上。
+    """
+    from app.services import vector_index as vector_index_module
+
+    calls: list[list[str]] = []
+
+    async def fake_remove(document_ids, *, vectorstore=None):
+        calls.append([str(item) for item in document_ids])
+        return len(document_ids)
+
+    monkeypatch.setattr(vector_index_module, "remove_document_vectors", fake_remove)
+
+    doc_id, kb_id = seed_document_with_file(run, logged_in, monkeypatch, tmp_path)
+    body = assert_envelope(
+        client.delete(f"/api/v1/documents/delete/{doc_id}", headers=logged_in["headers"]), 200
+    )
+    assert calls == [[doc_id]]
+    assert body["data"]["vectors_removed"] == 1
+    assert body["data"]["kb_id"] == kb_id
+
+
 def test_delete_without_file_still_reports_ok(client, logged_in, run, monkeypatch, tmp_path):
     """磁盘文件本来就不在：业务上删除成功，msg 里说明清楚，不能报 500"""
     doc_id, _ = seed_document_with_file(
@@ -187,7 +224,7 @@ def test_delete_without_file_still_reports_ok(client, logged_in, run, monkeypatc
 
 
 def test_delete_rejects_path_traversal(client, logged_in, run, monkeypatch, tmp_path):
-    """边界：file_path 被写成 data/<uid>/../secret.txt 时，只删记录，绝不删别人目录外的文件"""
+    """边界：file_path 被写成 <root>/<uid>/../secret.txt 时，只删记录，绝不删目录外的文件"""
     secret = tmp_path / "secret.txt"
     secret.write_text("别的东西")
     doc_id, _ = seed_document_with_file(
@@ -195,7 +232,7 @@ def test_delete_rejects_path_traversal(client, logged_in, run, monkeypatch, tmp_
         logged_in,
         monkeypatch,
         tmp_path,
-        file_path=f"data/{logged_in['user_id']}/../secret.txt",
+        file_path=f"{data_root()}/{logged_in['user_id']}/../secret.txt",
         with_file=False,
     )
 
@@ -209,7 +246,7 @@ def test_delete_rejects_path_traversal(client, logged_in, run, monkeypatch, tmp_
 def test_delete_skips_file_outside_canonical_layout(client, logged_in, run, monkeypatch, tmp_path):
     """边界：库里存的是 data/<uid>/documents/xxx.md（和 delete_document_file 的拼法不一致）
     → 认定路径不可信，只删记录，避免删错文件"""
-    stray = tmp_path / "data" / logged_in["user_id"] / "其它目录" / "x.md"
+    stray = tmp_path / data_root() / logged_in["user_id"] / "其它目录" / "x.md"
     stray.parent.mkdir(parents=True, exist_ok=True)
     stray.write_text("内容")
     doc_id, _ = seed_document_with_file(
@@ -217,7 +254,7 @@ def test_delete_skips_file_outside_canonical_layout(client, logged_in, run, monk
         logged_in,
         monkeypatch,
         tmp_path,
-        file_path=f"data/{logged_in['user_id']}/其它目录/x.md",
+        file_path=f"{data_root()}/{logged_in['user_id']}/其它目录/x.md",
         with_file=False,
     )
 
@@ -281,7 +318,7 @@ def test_service_delete_document_file_helper(tmp_path, monkeypatch):
     owner, other, kb_id, doc_id = (str(uuid_lib.uuid4()) for _ in range(4))
 
     # 库主人自己传的 → 个人目录 data/{owner}/{kb_id}/
-    own_dir = tmp_path / "data" / owner / kb_id
+    own_dir = tmp_path / data_root() / owner / kb_id
     own_dir.mkdir(parents=True)
     (own_dir / f"{doc_id}.md").write_text("x")
     assert delete_document_file(owner, owner, kb_id, doc_id, "md") is True
@@ -289,7 +326,7 @@ def test_service_delete_document_file_helper(tmp_path, monkeypatch):
     assert delete_document_file(owner, owner, kb_id, doc_id, "md") is False
 
     # 被授权人传的 → data/share/{kb_id}/，用 (库owner, 上传者) 复算同样能定位
-    share_dir = tmp_path / "data" / "share" / kb_id
+    share_dir = tmp_path / share_root() / kb_id
     share_dir.mkdir(parents=True)
     (share_dir / f"{doc_id}.md").write_text("y")
     assert delete_document_file(owner, other, kb_id, doc_id, "md") is True
@@ -330,12 +367,13 @@ def uploaded_files(tmp_path, kb_owner_id=None, kb_id=None):
       少扫一个就会把协作上传的文件误判成 orphan，这一点在 /status 那边同理。
     - 不传：扫整个 data/，用来断言「失败回滚后没留垃圾」。
     """
+    root = tmp_path / data_root()
     if kb_id is None:
-        roots = [tmp_path / "data"]
+        roots = [root]
     else:
         roots = [
-            tmp_path / "data" / str(kb_owner_id) / str(kb_id),
-            tmp_path / "data" / "share" / str(kb_id),
+            root / str(kb_owner_id) / str(kb_id),
+            tmp_path / share_root() / str(kb_id),
         ]
     names = []
     for root in roots:
@@ -362,7 +400,7 @@ def test_upload_success(client, logged_in, run, engine, monkeypatch, tmp_path):
     assert data["download_url"].endswith(data["id"])
 
     # 落盘按约定：data/{user_id}/{document_id}.{ext}
-    on_disk = tmp_path / "data" / logged_in["user_id"] / kb_id / f"{data['id']}.md"
+    on_disk = tmp_path / data_root() / logged_in["user_id"] / kb_id / f"{data['id']}.md"
     assert on_disk.exists() and on_disk.read_bytes() == b"# hello md"
     assert uploaded_files(tmp_path, logged_in["user_id"], kb_id) == [f"{data['id']}.md"]
 
@@ -559,7 +597,7 @@ def test_status_detects_orphan_file(client, logged_in, run, monkeypatch, tmp_pat
     """磁盘上有文件、库里没记录 → orphan_files（占空间的垃圾）"""
     monkeypatch.chdir(tmp_path)
     doc_id, kb_id = seed_document_with_file(run, logged_in, monkeypatch, tmp_path)
-    orphan_dir = tmp_path / "data" / logged_in["user_id"] / kb_id
+    orphan_dir = tmp_path / data_root() / logged_in["user_id"] / kb_id
     (orphan_dir / "11111111-1111-1111-1111-111111111111.md").write_text("垃圾")
 
     data = assert_envelope(
@@ -733,7 +771,7 @@ def test_download_rejects_path_outside_user_dir(client, logged_in, run, monkeypa
 def test_legacy_layout_is_readable_but_not_deleted(client, logged_in, run, monkeypatch, tmp_path):
     """老布局遗留（data/kb/...）：仍能下载（读比删宽松）；删除只删记录、不碰磁盘
 
-    注意 /status 的 orphan_files 只扫当前约定的两个目录，所以放在 data/kb/ 里的历史文件
+    注意 /status 的 orphan_files 只扫当前约定的两个目录，所以放在 <root>/kb/ 里的历史文件
     不会被报出来 —— 这类遗留要靠一次性清理脚本处理，不属于接口职责。
     """
     kb_id = make_kb(run, logged_in["user_id"], name="遗留布局库")
@@ -742,13 +780,13 @@ def test_legacy_layout_is_readable_but_not_deleted(client, logged_in, run, monke
         doc = await _add_doc(
             session, _u(kb_id), _u(logged_in["user_id"]), filename="遗留.md", file_hash="legacy-hash"
         )
-        doc.file_path = f"data/kb/{kb_id}/{doc.id}.md"     # 上一轮废弃的约定
+        doc.file_path = f"{data_root()}/kb/{kb_id}/{doc.id}.md"   # 上一轮废弃的约定（老布局仍在 root 内，读要宽松）
         await session.commit()
         return str(doc.id)
 
     monkeypatch.chdir(tmp_path)
     doc_id = run(_seed)
-    legacy = tmp_path / "data" / "kb" / kb_id / f"{doc_id}.md"
+    legacy = tmp_path / data_root() / "kb" / kb_id / f"{doc_id}.md"
     legacy.parent.mkdir(parents=True)
     legacy.write_text("旧位置的内容")
 

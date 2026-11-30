@@ -15,7 +15,7 @@
 | Node | 20+（本机 20.19.2 跑得动 Vite 8） | 前端 | `package.json` 的 `engines` 是模板带的，不用当真 |
 | LLM | DeepSeek `deepseek-chat` | ✅ | 只出文字，**没有视觉输入** |
 | Embedding | 百炼 `text-embedding-v3` / 1024 维 / 单请求 ≤10 条 | ✅ | 兼容模式 `https://dashscope.aliyuncs.com/compatible-mode/v1` |
-| Vision | 百炼 `qwen-vl-max` | 可选 | 图片描述车道；没 key 就退回"只存档不解析" |
+| Vision | 百炼 `qwen3-vl-plus`（模型名**按账号开通情况**，先查 `/models`） | 可选 | 图片描述车道；没 key 就退回"只存档不解析" |
 | Pillow | 10+ | 可选 | 送视觉模型前缩放；没装则超限图片明确报错 |
 | PyMuPDF | 1.24+ | 可选 | 只有 `SCANNED_PDF_VISION=True` 才需要 |
 
@@ -27,8 +27,8 @@
 | 前端 dev | `0.0.0.0:5173`（vite 代理 `/api`、`/health` → 127.0.0.1:8000） |
 | `data/` | **只有用户上传的原件**：`data/{user_id}/{kb_id}/{doc_id}.{ext}` + `data/share/{kb_id}/` |
 | `var/` | 可重建的派生物（local 记忆自测 jsonl 等），删了不心疼 |
-| `logs/` | `start.sh all` 的内联模式后端日志（`logs/api.log`、`logs/terminal.log`），已 gitignore |
-| 切块/向量/记忆 | **不在磁盘上**：全在 PG（`chunks` 表、`langchain_pg_*`、`long_term_memory`） |
+| `logs/` | 后端日志目录：`app.log`（应用自己滚动的完整历史，含 request_id）+ `api.log` / `terminal.log`（`start.sh` 重定向用）。整个目录已 gitignore |
+| 切块/向量/记忆 | **不在磁盘上**：全在 PG（`chunks` 表 + `langchain_pg_collection`/`langchain_pg_embedding`，`kb_documents` 与 `long_term_memory` 只是这张表里的两个 **collection 名**，不是表名） |
 
 ## 3. 从零装（干净机器，逐条能复制）
 
@@ -84,6 +84,12 @@ npm run build                                    # 产物在 dist/（当前没�
 | | `SHORT_TERM_*` | 见配置 | `SHORT_TERM_PERSIST=False` 时窗口只在进程内 → 重启即丢（TODO §3） |
 | 缓存 | `REDIS_ENABLED` / `REDIS_URL` / `USER_CACHE_TTL_SECONDS` | True / localhost:6379/0 / 300 | 缓存只加速鉴权，**吊销 token 永远查库** |
 | 索引 | `DOCUMENT_INDEX_ON_UPLOAD` | `True` | 换成 worker 队列时设 False，改由消费者调 `process_document` |
+| 日志 | `LOG_LEVEL` / `LOG_TO_CONSOLE` / `LOG_TO_FILE` | `INFO` / `True` / `True` | 容器里可以只留 stdout（交给 `docker logs`/journald 轮转），此时 `LOG_TO_FILE=False` |
+| | `LOG_DIR` / `LOG_MAX_BYTES` / `LOG_BACKUP_COUNT` | `logs` / 10MB / 5 | 最多占 60MB；卷挂载盘时记得给目录写权限，**建不起来只退回终端不影响启动** |
+| 忘记密码 | `RESET_DELIVERY` | `console` | **多用户/公网必须换 `smtp`**：console=链接进日志、file=`var/reset/` 明文，两者都等于"能读就能改密码" |
+| | `RESET_CODE_LENGTH` / `RESET_CODE_TTL_MINUTES` / `RESET_CODE_MAX_ATTEMPTS` | 6 / 10 / 5 | 短码三道闸：位数、有效期、试错次数。`./start.sh check` 会拒绝 <4 位与 0 次上限 |
+| | `RESET_REQUEST_COOLDOWN_SECONDS` / `RESET_REQUEST_IP_LIMIT` | 60 / 10 | 冷却查库判定（没 Redis 也生效），IP 计数走 Redis 且 fail-open |
+| | `SMTP_HOST/PORT/USER/PASSWORD/FROM/SMTP_SSL` | 空 | 只有 smtp 通道用到；key 只进 `.env`（DEPLOYMENT §7 那条一起管） |
 
 ## 5. 四种运行形态
 
@@ -183,7 +189,10 @@ your.domain { reverse_proxy 127.0.0.1:8000 }
 - [ ] HTTPS + 反代 SSE 两个参数；`--workers 1` 或者已经做完 Redis 广播
 - [ ] `data/`、`var/` 落在有备份的卷上，并配磁盘配额（上传是 20MB/张，被刷就是磁盘事故）
 - [ ] 备份与恢复演练过一次（见 `docs/OPERATIONS.md` §3）
-- [ ] 日志里没有密码/token/用户资料原文；错误带 trace_id
+- [x] 日志层已统一（`app/core/logging_conf.py`）：`logs/app.log` 滚动、每条带 `request_id`、
+      500 落完整 traceback 且响应体回 `data.trace_id`（`docs/TESTPLAN.md` §1.11 TC-LOG-01~05）；
+      仍要人工确认的是**内容**：日志里不该出现密码/token/API key（`RESET_DELIVERY=console` 例外，
+      那条链接本来就在日志里 —— 所以多人环境必须换 smtp）
 - [ ] `docs/TESTPLAN.md` §1.1–§1.6 全绿
 
 ## 8. 升级与回滚

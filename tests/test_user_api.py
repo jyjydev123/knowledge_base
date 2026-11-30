@@ -199,6 +199,62 @@ def test_delete_account_wrong_password(client, user_headers):
     )
 
 
+def test_delete_account_clears_long_term_memory(client, register, monkeypatch):
+    """注销必须清长期记忆：外键级联**管不到**它（pgvector 只按 cmetadata->>'user_id' 关联，
+    local 车道是 var/memory 下的 JSONL）。漏了这段就是"人注销了、库里还留着这个人的原话"。"""
+    from app.api.v1 import userrouter
+
+    created = assert_envelope(register(username="zhaosi", email="zhaosi@example.com"), 200)["data"]
+    token = assert_envelope(
+        client.post("/api/v1/user/login", json={"account": "zhaosi", "password": "abc123456"}), 200
+    )["data"]["access_token"]
+    calls: list[str] = []
+
+    class FakeMemory:
+        def clear_user(self, user_id):
+            calls.append(str(user_id))
+            return 3
+
+    monkeypatch.setattr(userrouter, "get_long_term_memory", lambda: FakeMemory())
+    body = assert_envelope(
+        client.post(
+            "/api/v1/user/delete",
+            json={"password": "abc123456"},
+            headers={"Authorization": f"Bearer {token}"},
+        ),
+        200,
+    )
+    assert "注销" in body["msg"]
+    assert calls == [created["id"]]   # 清的就是被注销那个人，不是别人
+
+
+def test_delete_account_survives_memory_failure(client, register, monkeypatch):
+    """记忆后端炸了也不能把注销变成 500：用户行此时已提交，报错只会留下"密码已废但提示失败"的半死状态"""
+    from app.api.v1 import userrouter
+
+    register(username="zhaosi", email="zhaosi@example.com")
+    token = assert_envelope(
+        client.post("/api/v1/user/login", json={"account": "zhaosi", "password": "abc123456"}), 200
+    )["data"]["access_token"]
+
+    class Boom:
+        def clear_user(self, user_id):
+            raise RuntimeError("pgvector 连不上")
+
+    monkeypatch.setattr(userrouter, "get_long_term_memory", lambda: Boom())
+    assert_envelope(
+        client.post(
+            "/api/v1/user/delete",
+            json={"password": "abc123456"},
+            headers={"Authorization": f"Bearer {token}"},
+        ),
+        200,
+    )
+    assert_envelope(
+        client.post("/api/v1/user/login", json={"account": "zhaosi", "password": "abc123456"}), 401
+    )
+
+
 # ---------------- 管理员列表 ----------------
 def test_list_requires_admin(client, user_headers):
     body = assert_envelope(client.get("/api/v1/user/list", headers=user_headers), 403)
