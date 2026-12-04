@@ -191,7 +191,8 @@ def test_修改_被授权read_write都不行(client, run):
 def test_删除路由必须排在共享授权之后(client):
     """防回归：`DELETE /kb/{kb_id}` 写在 `DELETE /kb/share` 之前的话，
     取消授权会先撞上动态段，"share" 被当 uuid 解析 → 422，接口整个坏掉。"""
-    paths = [route.path for route in kb_router.routes]
+    # routes 里除了 APIRoute 还有别的类型（没有 .path），只取有 path 的那些来看顺序
+    paths = [str(getattr(route, 'path', '')) for route in kb_router.routes]
     assert paths.index("/kb/share") < paths.index("/kb/{kb_id}")
 
 

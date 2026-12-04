@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_password_hash, verify_password
 from app.db.models import PasswordResetCode
+from app.db.rows import affected_rows
 
 CODE_LENGTH = 6               # 6 位数字，手机上好输（RESET_CODE_LENGTH 可改，但别低于 6）
 CODE_HASH_MAX_LENGTH = 72     # 与 models 里 String(72) 对齐（bcrypt 串 60 字符）
@@ -175,14 +176,14 @@ async def invalidate_user_codes(user_id, db: AsyncSession) -> int:
         .values(used_at=utc_now())
     )
     await db.commit()
-    return int(result.rowcount or 0)
+    return affected_rows(result)
 
 
 async def purge_expired(db: AsyncSession) -> int:
     """清掉过期记录（申请量大的时候挂定时任务；现在给 preflight/手工清理用）"""
     result = await db.execute(delete(PasswordResetCode).where(PasswordResetCode.expires_at < utc_now()))
     await db.commit()
-    return int(result.rowcount or 0)
+    return affected_rows(result)
 
 
 async def list_for_user(user_id, db: AsyncSession, limit: int = 10) -> list[PasswordResetCode]:

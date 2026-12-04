@@ -59,7 +59,7 @@ def parse(path: Path) -> ParsedDocument:
                 "扫描件兜底：.env 打开 SCANNED_PDF_VISION 并安装 pymupdf（uv add pymupdf）"
             )
         blocks, described = _describe_pages_by_vision(Path(path))
-        info = reader.metadata or {}
+        title, author = _read_metadata(reader)
         return ParsedDocument(
             blocks=blocks,
             meta={
@@ -68,21 +68,37 @@ def parse(path: Path) -> ParsedDocument:
                 # 诚实记录"只看了前几页"，否则用户以为整本扫描件都进索引了
                 "scanned_via": "vision",
                 "pages_described": described,
-                "title": str(info.title) if getattr(info, "title", None) else None,
-                "author": str(info.author) if getattr(info, "author", None) else None,
+                "title": title,
+                "author": author,
             },
         )
 
-    info = reader.metadata or {}
+    title, author = _read_metadata(reader)
     return ParsedDocument(
         blocks=blocks,
         meta={
             "format": "pdf",
             "page_count": page_count,
-            "title": str(info.title) if getattr(info, "title", None) else None,
-            "author": str(info.author) if getattr(info, "author", None) else None,
+            "title": title,
+            "author": author,
         },
     )
+
+
+def _read_metadata(reader) -> tuple[str | None, str | None]:
+    """取 PDF 的标题与作者（进 meta，也进 prompt）
+
+    `reader.metadata` 的类型是 `DocumentInformation | None`。原来写
+    `info = reader.metadata or {}` 再 `info.title`：那个空字典把类型并成了
+    `DocumentInformation | dict`，而 dict 上没有 `.title` —— 检查器当场报错，
+    运行时也全靠 `getattr(..., None)` 遮着。现在读不到就老实返回 (None, None)。
+    """
+    info = reader.metadata
+    if info is None:
+        return None, None
+    title = getattr(info, "title", None)
+    author = getattr(info, "author", None)
+    return (str(title) if title else None), (str(author) if author else None)
 
 
 def _describe_pages_by_vision(path: Path) -> tuple[list[ParsedBlock], int]:
@@ -94,7 +110,7 @@ def _describe_pages_by_vision(path: Path) -> tuple[list[ParsedBlock], int]:
         reason = settings.vision_lane_block_reason
         raise DocumentParseError(f"没有从 PDF 中提取到文字，可能是扫描件；视觉车道未就绪：{reason}")
     try:
-        import fitz  # PyMuPDF
+        import fitz  # PyMuPDF  # pyright: ignore[reportMissingImports]  ← 可选依赖，没装有明确报错
     except ImportError as exc:
         raise DocumentParseError(
             "没有从 PDF 中提取到文字，可能是扫描件；页面栅格化需要可选依赖 pymupdf（uv add pymupdf）"

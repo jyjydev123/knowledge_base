@@ -13,6 +13,7 @@ from app.api.v1 import documentrouter
 from app.core.config import settings
 from tests.test_document_api import assert_envelope, make_kb, upload, uploaded_files
 from tests.test_kb_share_api import account, share
+from tests.test_schema_models import _need
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
 JPEG_MAGIC = b"\xff\xd8\xff\xe0" + b"\x00" * 40
@@ -200,7 +201,7 @@ def test_failed文档可以重跑(client, logged_in, run, monkeypatch, tmp_path)
     doc_id = assert_envelope(upload(client, logged_in["headers"], kb_id=kb_id), 200)["data"]["id"]
 
     async def _fail(session):
-        document = await document_crud.get_document_any(doc_id, session)
+        document = _need(await document_crud.get_document_any(doc_id, session))
         await document_crud.update_status(document, DocStatus.FAILED, session, error_msg="解析炸了")
 
     run(_fail)
@@ -214,7 +215,7 @@ def test_failed文档可以重跑(client, logged_in, run, monkeypatch, tmp_path)
     assert scheduled == [doc_id], "重跑必须带 force，否则已索引的会被跳过"
 
     async def _status(session):
-        document = await document_crud.get_document_any(doc_id, session)
+        document = _need(await document_crud.get_document_any(doc_id, session))
         return document.status, document.error_msg
 
     assert run(_status) == ("pending", None), "重跑前必须把状态拨回 pending 并清掉旧的 error_msg"

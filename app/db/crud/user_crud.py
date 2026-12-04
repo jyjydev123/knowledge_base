@@ -99,12 +99,13 @@ async def is_email_taken(email: str, db: AsyncSession, exclude_id=None) -> bool:
     return (await db.execute(stmt)).first() is not None
 
 
+# 返回 None = 撞了用户名/邮箱唯一索引（并发注册），调用方必须判空后再报 409
 async def create_user(
     user_in: UserCreate,
     hashed_password: str,
     db: AsyncSession,
     role: str = UserRole.USER,
-) -> User:
+) -> User | None:
     """创建用户
 
     用户名 / 邮箱唯一索引冲突时返回 None（并回滚事务），

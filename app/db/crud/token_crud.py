@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Token
+from app.db.rows import affected_rows
 
 
 def hash_token(token: str) -> str:
@@ -86,7 +87,7 @@ async def revoke_token(token: str, db: AsyncSession) -> bool:
         return False
     result = await db.execute(delete(Token).where(Token.token_hash == hash_token(token)))
     await db.commit()
-    return (result.rowcount or 0) > 0
+    return affected_rows(result) > 0
 
 
 async def revoke_all_user_tokens(user_id, db: AsyncSession) -> int:
@@ -96,7 +97,7 @@ async def revoke_all_user_tokens(user_id, db: AsyncSession) -> int:
         return 0
     result = await db.execute(delete(Token).where(Token.user_id == pk))
     await db.commit()
-    return result.rowcount or 0
+    return affected_rows(result)
 
 
 async def purge_expired_tokens(db: AsyncSession) -> int:
@@ -105,7 +106,7 @@ async def purge_expired_tokens(db: AsyncSession) -> int:
         delete(Token).where(Token.expires_at < datetime.now(timezone.utc))
     )
     await db.commit()
-    return result.rowcount or 0
+    return affected_rows(result)
 
 
 async def list_active_tokens(user_id, db: AsyncSession) -> list[Token]:

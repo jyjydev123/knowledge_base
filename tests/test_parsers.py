@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -56,18 +57,26 @@ def make_docx(path: Path) -> None:
     table.cell(0, 1).text = "能做什么"
     table.cell(1, 0).text = "read"
     table.cell(1, 1).text = "看列表、详情、下载"
-    doc.save(path)
+    # python-docx / python-pptx 的 save 只收 str 或二进制流：传 Path 运行时没问题，签名上过不去
+    doc.save(str(path))
 
 
 def make_pptx(path: Path) -> None:
     from pptx import Presentation
+    from pptx.shapes.autoshape import Shape
     from pptx.util import Inches
 
     prs = Presentation()
     first = prs.slides.add_slide(prs.slide_layouts[1])       # 标题 + 内容
-    first.shapes.title.text = "季度复盘"
-    first.placeholders[1].text = "营收增长 20%\n成本下降 5%"
-    first.notes_slide.notes_text_frame.text = "备注：这一页要强调成本口径变化"
+    title = first.shapes.title
+    assert title is not None, "版式 1 必须带标题占位符"
+    title.text = "季度复盘"
+    # placeholders[i] 的返回标注是 BaseShape（没有 .text），运行时拿到的是 SlidePlaceholder
+    body = cast(Shape, first.placeholders[1])
+    body.text = "营收增长 20%\n成本下降 5%"
+    notes = first.notes_slide.notes_text_frame
+    assert notes is not None, "新建的备注页应该带正文占位符"
+    notes.text = "备注：这一页要强调成本口径变化"
 
     second = prs.slides.add_slide(prs.slide_layouts[6])      # 空白页 + 表格
     shape = second.shapes.add_table(2, 2, Inches(1), Inches(1), Inches(4), Inches(1)).table
@@ -75,7 +84,7 @@ def make_pptx(path: Path) -> None:
     shape.cell(0, 1).text = "数值"
     shape.cell(1, 0).text = "命中率"
     shape.cell(1, 1).text = "0.83"
-    prs.save(path)
+    prs.save(str(path))
 
 
 # ---------------- Markdown / 纯文本 ----------------

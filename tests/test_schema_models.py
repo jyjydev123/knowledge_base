@@ -18,6 +18,20 @@ def _u(value) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
 
 
+
+
+def _need(value):
+    """断言"这一步必须成功"，顺便把 Optional 收窄
+
+    `get_session` / `get_document_any` / `new_chat` 这些函数的返回类型本来就是 `X | None`
+    （越权、并发删除都会拿到 None），用例里直接点属性会被 basedpyright 判一条
+    reportOptionalMemberAccess。写 `assert x is not None` 也能收窄，但失败时只有一行
+    `assert`，看不出是哪一步没建出来 —— 这个 helper 就是给那句失败一个名字。
+    """
+    assert value is not None, "种子数据没建出来（这一步不该返回 None）"
+    return value
+
+
 async def _add_user(session, username="zhangsan", email="zhangsan@example.com") -> User:
     user = User(username=username, email=email, hashed_password="hash")
     session.add(user)

@@ -8,8 +8,10 @@
 import asyncio
 import json
 import time
+from typing import cast
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import cache
 from app.core.config import settings
@@ -172,7 +174,9 @@ def test_只读车道_第二次不再查库(fake, run, monkeypatch):
     # 第一次：缓存里没有，必须回源（用真 Session）
     first = run(lambda db: uc.get_user_cached(user.id, db))
     # 第二次：传一个"碰一下就报错"的假 Session —— 能返回就说明它压根没用数据库
-    second = asyncio.run(uc.get_user_cached(user.id, _Guard()))
+    # _Guard 是"碰一下就报错"的假 Session，只为证明第二次没走数据库；
+    # 它不是 AsyncSession，用 cast 明确"这里是故意塞的替身"，而不是把生产签名放宽
+    second = asyncio.run(uc.get_user_cached(user.id, cast(AsyncSession, _Guard())))
 
     assert first is not None and second is not None
     assert len(calls) == 1, "第二次必须命中缓存，不然这层缓存等于没做"
@@ -217,6 +221,7 @@ def test_写车道一定回源(fake, run, monkeypatch):
 
     async def _load(db):
         fresh = await uc.load_for_write(user.id, db)
+        assert fresh is not None, "受管读必须拿得到用户"
         # 受管对象这件事必须在 Session 还开着的时候验（出了 run 夹具它就 detach 了）
         return fresh, sa_inspect(fresh).session is not None
 

@@ -8,9 +8,10 @@
 
 import asyncio
 import json
+from typing import Any
 
 import pytest
-from langchain.chat_models.base import BaseChatModel
+from langchain_core.language_models.chat_models import BaseChatModel  # 公开入口（langchain.* 那份没导出）
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage
 from pydantic import ValidationError
 
@@ -31,7 +32,7 @@ from app.rag.output.struct_response import (
 
 def parse_frame(frame: str) -> dict:
     """按 SSE 规则解一帧，顺便验证帧本身是合法的"""
-    out = {"event": None, "id": None, "data": None}
+    out: dict[str, Any] = {"event": None, "id": None, "data": None}
     body = frame.rstrip("\n")
     assert frame.endswith("\n\n"), "SSE 帧必须以空行结束，否则前端会把两帧粘成一帧"
     for line in body.split("\n"):
@@ -279,7 +280,9 @@ def test_answer_为空时给出固定的不知道话术():
 
 
 def test_sources_可以不填但类型要对():
-    answer = AgentAnswer(answer="甲", sources=[{"document_id": "d1"}])
+    # 这条测的就是「传 dict 能不能被校验成 SourceRef」，所以走 model_validate，
+    # 而不是在构造签名里直接塞 dict（类型上那本来就不合法）
+    answer = AgentAnswer.model_validate({"answer": "甲", "sources": [{"document_id": "d1"}]})
     assert answer.sources[0].document_id == "d1" and answer.sources[0].score is None
 
 

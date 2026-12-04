@@ -385,7 +385,6 @@ async def delete_document(
 
     # d. 路径边界（只读校验，此刻还不碰磁盘）
     plan = _cleanup_plan(document, access.kb.owner_id)
-    kb_id, ext = plan if plan else (None, None)
 
     # e. 先数清切块（删完就数不到了，级联是静默发生的），再删数据库记录
     chunks_before = await chunk_crud.count_document_chunks(document.id, db)
@@ -414,6 +413,9 @@ async def delete_document(
             _out(False, "存储路径不合法，没碰磁盘（孤儿文件用 scripts/prune_data.py 对账）"),
             msg="文档记录已删除（存储路径不合法，未清理磁盘文件）",
         )
+    # 解包放在判空之后：上面那条 return 走掉之后 plan 一定有值，
+    # 提前用 `plan if plan else (None, None)` 只会把 Optional 一路带到 delete_document_file
+    kb_id, ext = plan
 
     # f. 再删磁盘文件
     try:

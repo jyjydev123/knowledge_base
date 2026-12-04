@@ -53,3 +53,24 @@ exclude = ["frontend", "data", "app/.venv", ".venv"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 ignore = ["B008"]  # FastAPI 依赖注入惯用 Default 值（Depends/File/Query）当参数默认值
+
+[tool.basedpyright]
+# Zed 里的 python 语言服务读这一段。这个项目**从没跑过静态类型检查**，所以别一上来就
+# recommended/all：全仓库有 160 处 `list[dict]` / 裸 `dict` 这类**故意宽松**的注解
+# （sources / errors / extra 这些 JSON 列的字段随车道变化，写成 TypedDict 只会没人去维护），
+# 严格模式下它们全变成 Unknown 噪声，真传错类型的报错反而被淹掉。
+# 想收紧时：把 typeCheckingMode 换成 "recommended"，再逐条把下面的开关升回 "warn"。
+typeCheckingMode = "standard"
+pythonVersion = "3.11"          # 与 requires-python 对齐；本机跑 3.14 不代表能用到 3.14 的语法/类型
+venvPath = "."
+venv = ".venv"
+include = ["app", "scripts", "tests"]
+exclude = ["**/__pycache__", ".venv", "frontend", "data", "var", "logs"]
+# 宽松注解的直接后果，关掉是刻意的，不是漏配
+reportUnknownMemberType = "none"
+reportUnknownParameterType = "none"
+reportUnknownVariableType = "none"
+reportMissingTypeStubs = "none"
+# 项目里的 isinstance 大多是**防御式**的（uuid/str 混传来路：HTTP 入参、JSON 列、CLI 参数），
+# 检查器按"上游已声明的类型"会判成多余，但这些恰恰是我们不信任上游的地方
+reportUnnecessaryIsInstance = "none"

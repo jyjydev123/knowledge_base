@@ -1,0 +1,15 @@
+{
+  // 和 pyproject 的 [tool.basedpyright] 对齐，**显式钉住检查模式**。
+  // 原因：Zed 的 python 扩展可能按自己的默认值（recommended）下发 initialization_options，
+  // 而那个优先级高于配置文件 —— recommended 会去追究每一处 `list[dict]` 的 Unknown，
+  // 本项目有 160 处这样的**刻意宽松**注解（JSON 列的字段随车道变化），实测会刷出
+  // 245 errors / 5561 warnings，真正的类型错反而看不见。
+  // 想收紧：改这里 + pyproject 两处一起换成 "standard" 以上的档位，逐条把开关升回 warn。
+  "context_servers": {
+    "basedpyright": {
+      "settings": {
+        "typeCheckingMode": "standard"
+      }
+    }
+  }
+}

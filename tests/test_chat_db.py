@@ -15,7 +15,7 @@ from app.db.models import ChatMessage, ChatRole, ChatSession
 from app.rag import chat
 from app.rag.memory.local import LocalJsonBackend
 from app.rag.memory.store import LongTermMemory
-from tests.test_schema_models import _add_kb, _add_user
+from tests.test_schema_models import _add_kb, _add_user, _need
 
 
 @pytest.fixture()
@@ -40,7 +40,7 @@ def store(tmp_path):
 
 
 def test_新建会话带默认标题(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     assert isinstance(session, ChatSession)
     assert session.title == "新对话"
     assert session.message_count == 0 and session.summary_seq == 0
@@ -60,15 +60,15 @@ def test_非法user_id建不出会话(run):
 
 
 def test_别人的session_id换不到会话(run, user, other_user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     assert run(lambda db: chat.get_chat(session.id, other_user.id, db)) is None
     assert run(lambda db: chat.get_chat(session.id, user.id, db)) is not None
 
 
 def test_列表按最后发言时间倒序(run, user):
     async def _build(db):
-        older = await chat.new_chat(user.id, db, title="先建的")
-        newer = await chat.new_chat(user.id, db, title="后发言的")
+        older = _need(await chat.new_chat(user.id, db, title="先建的"))
+        newer = _need(await chat.new_chat(user.id, db, title="后发言的"))
         await chat_crud.append_message(newer, ChatRole.USER, "说一句", db)
         return older.id
 
@@ -88,23 +88,23 @@ def test_列表只返回自己的会话(run, user, other_user):
 
 
 def test_改名越权与正常(run, user, other_user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     renamed = run(lambda db: chat.rename_chat(session.id, user.id, "季度报销口径讨论", db))
     assert renamed.title == "季度报销口径讨论"
     assert run(lambda db: chat.rename_chat(session.id, other_user.id, "越权改名", db)) is None
 
 
 def test_删除会话后取不到(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     assert run(lambda db: chat.delete_chat(session.id, user.id, db)) is True
     assert run(lambda db: chat_crud.get_session(session.id, user.id, db)) is None
 
 
 def test_删除会话级联删消息(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
 
     async def _seed(db):
-        local = await chat_crud.get_session(session.id, user.id, db)
+        local = _need(await chat_crud.get_session(session.id, user.id, db))
         await chat_crud.append_message(local, ChatRole.USER, "问题", db)
         await chat_crud.append_message(local, ChatRole.ASSISTANT, "回答", db)
         return await chat_crud.count_messages(local.id, user.id, db)
@@ -126,13 +126,13 @@ def test_删除会话级联删消息(run, user):
 
 
 def test_seq从1开始连续(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
 
     async def _append(db):
-        local = await chat_crud.get_session(session.id, user.id, db)
+        local = _need(await chat_crud.get_session(session.id, user.id, db))
         seqs = []
         for role, content in ((ChatRole.USER, "第一问"), (ChatRole.ASSISTANT, "第一答"), (ChatRole.USER, "第二问")):
-            message = await chat_crud.append_message(local, role, content, db)
+            message = _need(await chat_crud.append_message(local, role, content, db))
             seqs.append(message.seq)
         return seqs
 
@@ -140,9 +140,9 @@ def test_seq从1开始连续(run, user):
 
 
 def test_空内容不入库(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     async def _empty(db):
-        local = await chat_crud.get_session(session.id, user.id, db)
+        local = _need(await chat_crud.get_session(session.id, user.id, db))
         return await chat_crud.append_message(local, ChatRole.USER, "   ", db)
 
     assert run(_empty) is None
@@ -150,9 +150,9 @@ def test_空内容不入库(run, user):
 
 def test_非法角色落到user(run, user):
     """role 会被原样拼进发给模型的 messages，脏值不能放进去"""
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     async def _bad_role(db):
-        local = await chat_crud.get_session(session.id, user.id, db)
+        local = _need(await chat_crud.get_session(session.id, user.id, db))
         return await chat_crud.append_message(local, "SYSTEM_INJECT", "内容", db)
 
     message = run(_bad_role)
@@ -160,10 +160,10 @@ def test_非法角色落到user(run, user):
 
 
 def test_消息记录token与引用(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     sources = [{"document_id": "d1", "chunk_id": "c1", "score": 0.71}]
     async def _with_sources(db):
-        local = await chat_crud.get_session(session.id, user.id, db)
+        local = _need(await chat_crud.get_session(session.id, user.id, db))
         return await chat_crud.append_message(local, ChatRole.ASSISTANT, "回答正文在这里", db, sources=sources)
 
     message = run(_with_sources)
@@ -171,10 +171,10 @@ def test_消息记录token与引用(run, user):
 
 
 def test_消息计数与最后发言时间同步(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
 
     async def _append(db):
-        local = await chat_crud.get_session(session.id, user.id, db)
+        local = _need(await chat_crud.get_session(session.id, user.id, db))
         await chat_crud.append_message(local, ChatRole.USER, "说一句很长的话", db)
         return await chat_crud.get_session(session.id, user.id, db)
 
@@ -189,10 +189,10 @@ def test_消息计数与最后发言时间同步(run, user):
 
 
 def test_历史翻页用before_seq(run, user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
 
     async def _seed(db):
-        local = await chat_crud.get_session(session.id, user.id, db)
+        local = _need(await chat_crud.get_session(session.id, user.id, db))
         for index in range(6):
             await chat_crud.append_message(local, ChatRole.USER, f"第{index}条", db)
 
@@ -204,7 +204,7 @@ def test_历史翻页用before_seq(run, user):
 
 
 def test_越权读历史返回None(run, user, other_user):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     assert run(lambda db: chat.read_history(session.id, other_user.id, db)) is None
 
 
@@ -214,7 +214,7 @@ def test_越权读历史返回None(run, user, other_user):
 
 
 def test_record_turn写两条消息(run, user, store):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     result = run(
         lambda db: chat.record_turn(
             session.id, user.id, "知识库权限怎么分", "分 read 和 write 两档", db, store=store
@@ -236,7 +236,7 @@ def test_record_turn可以自动建会话(run, user):
 
 
 def test_write_long_term关掉时只进历史(run, user, store):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     result = run(
         lambda db: chat.record_turn(
             session.id, user.id, "闲聊一句", "嗯嗯", db, write_long_term=False, store=store
@@ -249,7 +249,7 @@ def test_超轮数后摘要落库并推进水位线(run, user, store, monkeypatc
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "SHORT_TERM_MAX_TURNS", 1)
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
 
     async def _turns(db):
         for index in range(3):
@@ -269,17 +269,17 @@ def test_水位线之后不重复折叠(run, user, store, monkeypatch):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "SHORT_TERM_MAX_TURNS", 1)
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
 
     async def _turns(db):
         for index in range(2):
             await chat.record_turn(
                 session.id, user.id, f"问题{index}是关于知识库权限的", f"回答{index}", db, store=store
             )
-        first = await chat_crud.get_session(session.id, user.id, db)
+        first = _need(await chat_crud.get_session(session.id, user.id, db))
         first_summary, first_seq = first.summary, first.summary_seq
         await chat.record_turn(session.id, user.id, "再问一个别的", "再答一个", db, store=store)
-        second = await chat_crud.get_session(session.id, user.id, db)
+        second = _need(await chat_crud.get_session(session.id, user.id, db))
         return first_summary, second.summary, first_seq, second.summary_seq
 
     first_summary, second_summary, first_seq, second_seq = run(_turns)
@@ -289,7 +289,7 @@ def test_水位线之后不重复折叠(run, user, store, monkeypatch):
 
 def test_删除会话不影响长期记忆(run, user, store):
     """长期记忆是用户级事实，不属于某个会话；删会话不该把记忆带走"""
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     run(
         lambda db: chat.record_turn(session.id, user.id, "我负责后端", "好的", db, store=store)
     )
@@ -304,7 +304,7 @@ def test_删除会话不影响长期记忆(run, user, store):
 
 
 def test_load_context带出历史与长期记忆(run, user, store):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     store.write(str(user.id), "张三负责知识库后端模块", memory_type="fact")
     run(lambda db: chat.record_turn(session.id, user.id, "我是谁", "你是张三", db, store=store))
 
@@ -318,12 +318,12 @@ def test_load_context带出历史与长期记忆(run, user, store):
 
 
 def test_load_context越权返回None(run, user, other_user, store):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     assert run(lambda db: chat.load_context(session.id, other_user.id, "问题", db, store=store)) is None
 
 
 def test_参考资料与记忆都标注成数据(run, user, store):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     store.write(str(user.id), "用户负责后端", memory_type="fact")
     context = run(
         lambda db: chat.load_context(
@@ -338,7 +338,7 @@ def test_摘要进入context而不是原始长历史(run, user, store, monkeypat
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "SHORT_TERM_MAX_TURNS", 1)
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
 
     async def _turns(db):
         for index in range(4):
@@ -350,7 +350,7 @@ def test_摘要进入context而不是原始长历史(run, user, store, monkeypat
 
 
 def test_返回值能直接进ApiResponse(run, user, store):
-    session = run(lambda db: chat.new_chat(user.id, db))
+    session = _need(run(lambda db: chat.new_chat(user.id, db)))
     result = run(
         lambda db: chat.record_turn(session.id, user.id, "问", "答", db, write_long_term=False, store=store)
     )

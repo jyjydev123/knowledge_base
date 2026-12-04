@@ -153,7 +153,6 @@ async def stream_chat_tokens(
       - should_stop: 每次取下一个 chunk 前问一次。返回 True 就正常收尾发 done 帧，而不是抛取消异常 ——
         半截答案要能落库，前端也要收到一个明确的结束帧。
     """
-    agen: Any = None  # 提前 break（被 /stop）时要在 finally 里显式关掉，见函数末尾
     framer = _Framer()
     payload = envelope(200, "start", dict(meta or {}))
     yield framer.frame(EVENT_META, payload)
@@ -161,12 +160,15 @@ async def stream_chat_tokens(
     chat_messages = to_chat_messages(messages)
     collected: list[str] = []
     pending: asyncio.Future | None = None
-    agen: Any = None
+    agen: Any = None  # 提前 break（被 /stop）时要在 finally 里显式关掉，见函数末尾
     try:
         agen = model.astream(chat_messages).__aiter__()  # 注意：这里不传 stream_mode
         while True:
-            if pending is None:
-                pending = asyncio.ensure_future(agen.__anext__())
+            # 用 `or` 而不是 `if pending is None:`：语义完全一样。循环末尾会把 pending 置回
+            # None（准备下一轮），if 写法的类型收窄在回边上被丢掉，检查器于是认为下面
+            # shield(pending) 可能传进 None；而 `pending = pending or ensure_future(...)`
+            # 这个赋值把右侧的非 None 类型直接带了下来
+            pending = pending or asyncio.ensure_future(agen.__anext__())
             try:
                 if heartbeat_seconds > 0:
                     # shield 很关键：直接 wait_for(agen.__anext__()) 超时会**取消**这次读取，

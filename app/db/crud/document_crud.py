@@ -218,9 +218,14 @@ async def count_by_status(kb_id, db: AsyncSession) -> dict[str, int]:
     result = await db.execute(
         select(Document.status, func.count()).where(*conditions).group_by(Document.status)
     )
-    counts = {status: 0 for status in DocStatus}
+    # 出参契约是 dict[str, int]（DocumentStatusOut 直接吃它），而 GROUP BY 回来的键是枚举
+    # （PG 走 ColType 的枚举适配、SQLite 返回字符串），所以两边都要落到 str 上再计数：
+    # 以前先按枚举建键、再写 str 键，检查器看到的是「DocStatus 的字典里塞 str」，
+    # 而且两个键会同时存在（同一状态计两遍、调用方只看见一个）。
+    counts: dict[str, int] = {str(item.value): 0 for item in DocStatus}
     for status_value, count in result.all():
-        counts[status_value] = int(count)
+        key = str(getattr(status_value, "value", status_value))
+        counts[key] = counts.get(key, 0) + int(count)
     return counts
 
 
@@ -287,9 +292,7 @@ async def refresh_kb_stats(kb_id, db: AsyncSession, *, bump_version: bool = True
     await db.refresh(kb)
     return kb
 
-async def get_document_by_userid_and_kdid(
-    user_id: str,
-    kb_id: str,
-    db: AsyncSession
-)-> list[str]:
-    pass
+# 占位：按「人 + 库」取文档路径。没实现就别让它悄悄返回空列表 —— 空列表在调用方
+# 看来等于「这个人的文档都不在磁盘上」，会被 /status 报成一片 missing。
+async def get_document_by_userid_and_kdid(user_id: str, kb_id: str, db: AsyncSession) -> list[str]:
+    raise NotImplementedError("未实现：需要 (owner_id, kb_id) 维度的 file_path 列表，实现前别接进 /status")

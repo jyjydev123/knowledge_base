@@ -81,7 +81,11 @@ async def register_user(payload: UserCreate, db: DB):
 @router.post("/login", response_model=ApiResponse[TokenResponse], summary="用户登录")
 async def login_user(payload: UserLogin, request: Request, db: DB):
     """登录：account 支持用户名或邮箱，成功后签发 JWT 并落库（便于退出登录）"""
-    user = await user_crud.get_user_by_account(payload.account, db)
+    # account 在 UserLogin 里是 str|None（也可以只传 username），_resolve_account 校验器
+    # 会把它补成非空，但类型上仍是 Optional —— 这里显式兜一次：拿不到就查空串，
+    # 下面 `user is None` 那分支照样返回同一个 401，不暴露账号是否存在
+    account = payload.account or payload.username or ""
+    user = await user_crud.get_user_by_account(account, db)
     # 用户不存在和密码错误返回同一个提示，避免暴露账号是否存在
     if user is None or not verify_password(payload.password, user.hashed_password):
         raise UnauthorizedError("用户名或密码错误")

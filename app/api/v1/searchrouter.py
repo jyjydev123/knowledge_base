@@ -11,6 +11,8 @@
     点名的库里有任何一个读不到 → 404（和详情/下载同一口径：不区分"不存在"和"没权限"）。
 """
 
+import logging
+import uuid
 from typing import Any
 
 from fastapi import APIRouter
@@ -25,8 +27,41 @@ from app.services import kb_access
 
 router = APIRouter(tags=["search"])
 
+logger = logging.getLogger("app.api.search")
+
 # SearchHit 的字段集，从这里取一次，避免 schema 加了字段这里忘了带
 _HIT_FIELDS = set(SearchHit.model_fields)
+
+
+def _to_hit(source: dict[str, Any], fallback_index: int) -> SearchHit | None:
+    """把检索层的一条 source 映射成出参模型
+
+    为什么不写 `SearchHit(**{k: source.get(k) for k in _HIT_FIELDS})`：
+      1. 检索层的 sources 是普通 dict（字段随车道增减），`.get()` 的返回类型是
+         `Unknown|None`，直接 splat 进必填字段，检查器只能报 9 条「None 不能给 UUID/int/str」；
+      2. 更要紧的是**运行时**：真缺一个键，那行代码是 ValidationError → 整个搜索 500，
+         而不是丢掉一条脏结果。显式取字段 + 兜底，坏数据就在这一层断掉。
+    """
+    try:
+        return SearchHit(
+            index=int(source.get("index") or fallback_index),
+            document_id=uuid.UUID(str(source["document_id"])),
+            kb_id=uuid.UUID(str(source["kb_id"])),
+            chunk_id=uuid.UUID(str(source["chunk_id"])),
+            chunk_seq=int(source.get("chunk_seq") or 0),
+            page=int(source["page"]) if source.get("page") is not None else None,
+            heading=str(source["heading"]) if source.get("heading") else None,
+            title=str(source.get("title") or ""),
+            score=float(source.get("score") or 0.0),
+            lane=str(source.get("lane") or "keyword"),
+            snippet=str(source.get("snippet") or ""),
+        )
+    except (KeyError, TypeError, ValueError):
+        logger.warning(
+            "跳过一条出处不完整的检索结果：缺字段=%s 实际字段=%s",
+            sorted(_HIT_FIELDS - set(source)), sorted(source),
+        )
+        return None
 
 
 @router.post("/search", response_model=ApiResponse[SearchOut], summary="全文/语义检索（不作答）")
@@ -64,7 +99,8 @@ async def search(
         top_k=payload.top_k or settings.CHAT_RETRIEVAL_TOP_K,
     )
 
-    hits = [SearchHit(**{key: source.get(key) for key in _HIT_FIELDS}) for source in found.sources]
+    hits = [hit for hit in (_to_hit(source, index) for index, source in enumerate(found.sources, 1))
+            if hit is not None]
     return ApiResponse.ok(
         SearchOut(
             query=payload.q,

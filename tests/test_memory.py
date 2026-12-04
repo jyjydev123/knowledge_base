@@ -217,6 +217,7 @@ def test_local_落盘后新实例读得到(tmp_path):
 def test_local_删除指定条目(tmp_path):
     store = make_store(tmp_path)
     memory_id = store.write("u1", "要被删掉的记忆", memory_type="fact")
+    assert memory_id is not None, "写入成功要返回 id（返回 None 说明被去重挡了）"
     assert store.forget("u1", [memory_id]) == 1
     assert store.count("u1") == 0
 

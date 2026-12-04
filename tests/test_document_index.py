@@ -19,7 +19,7 @@ from app.services import vector_index
 from app.services.chunker import chunk_blocks, chunk_parsed_document
 from app.services.parsers.base import ParsedBlock, ParsedDocument
 from app.services.process_document import data_root
-from tests.test_schema_models import _add_doc, _add_kb, _add_user
+from tests.test_schema_models import _add_doc, _add_kb, _add_user, _need
 
 # 必须落在 data_root() 里面：_safe_document_path 只认当前配置的根目录，
 # 写死 "data/..." 在测试车道（DATA_DIR=data/test-run）下会被当成越界路径拒掉
@@ -130,7 +130,7 @@ def test_跑完一遍状态变indexed并写入chunks(run, index_dir):
     assert result["chunks"] >= 1
 
     async def _check(db):
-        fresh = await document_crud.get_document_any(document.id, db)
+        fresh = _need(await document_crud.get_document_any(document.id, db))
         return fresh.status, fresh.chunk_count, fresh.token_count, await chunk_crud.count_document_chunks(fresh.id, db)
 
     status, chunk_count, token_count, rows = run(_check)
@@ -178,7 +178,7 @@ def test_空文档变failed并写error_msg(run, index_dir):
     assert result["ok"] is False and result["status"] == DocStatus.FAILED
 
     async def _msg(db):
-        fresh = await document_crud.get_document_any(document.id, db)
+        fresh = _need(await document_crud.get_document_any(document.id, db))
         return fresh.error_msg
 
     assert "OCR" in run(_msg) or "没有可提取" in run(_msg)
@@ -188,7 +188,7 @@ def test_文件不存在时failed而不是崩(run, index_dir):
     _, _, document = make_document(run, index_dir)
 
     async def _break_and_run(db):
-        fresh = await document_crud.get_document_any(document.id, db)
+        fresh = _need(await document_crud.get_document_any(document.id, db))
         fresh.file_path = str(Path(index_dir) / "早没了.md")
         await db.commit()
         return await pd.process_document(fresh.id, session=db)
@@ -202,7 +202,7 @@ def test_路径穿越被拒绝而不是读系统文件(run, index_dir):
     _, _, document = make_document(run, index_dir)
 
     async def _go(db):
-        fresh = await document_crud.get_document_any(document.id, db)
+        fresh = _need(await document_crud.get_document_any(document.id, db))
         fresh.file_path = "../../etc/passwd"
         await db.commit()
         return await pd.process_document(fresh.id, session=db)
@@ -238,7 +238,7 @@ def test_没有session参数时走全局引擎也不许抛(run, index_dir):
     _, _, document = make_document(run, index_dir)
 
     async def _break_path(db):
-        fresh = await document_crud.get_document_any(document.id, db)
+        fresh = _need(await document_crud.get_document_any(document.id, db))
         fresh.file_path = "data/test-index/这个文件不存在.md"
         await db.commit()
         return fresh.id

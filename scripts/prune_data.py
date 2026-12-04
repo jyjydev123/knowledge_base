@@ -40,6 +40,7 @@ setup_logging()
 from app.db import models  # noqa: F401,E402  确保文档模型注册
 from app.db.models import Document, KnowledgeBase, User  # noqa: E402
 from app.db.psql_config import AsyncSessionLocal  # noqa: E402
+from app.db.rows import affected_rows  # noqa: E402
 from app.services.process_document import data_root, document_storage_path  # noqa: E402
 
 
@@ -134,7 +135,7 @@ async def _delete_vector_rows(ids: list[str]) -> int:
                 {"ids": ids},
             )
             await db.commit()
-            return int(result.rowcount or 0)
+            return affected_rows(result)
     finally:
         await engine.dispose()
 
@@ -186,28 +187,34 @@ async def _db_state() -> tuple[set[Path], list[tuple[str, str]], set[str], list[
                 .join(KnowledgeBase, KnowledgeBase.id == Document.kb_id)
             )
         ).all()
+        # 含软删用户：人还在就不算垃圾。放在 async with 里取——原来这行在 for 循环内部，
+        # 于是"每处理一篇文档就重查一遍全表 users"，而且是在会话已经关掉之后
+        users = (await db.execute(select(User.id))).all()
+        # 向量残留单独一段：langchain 的表没装/没建时（纯 SQLite 或没跑过 embedding）不算失败。
+        # 放在同一个会话里读——这个函数的规矩就是"四样数据一次 asyncio.run 取完"（见 docstring）
+        try:
+            vec_rows = (await db.execute(
+                text(_VECTOR_ORPHAN_SQL), {"collection": settings.DOCUMENT_VECTOR_COLLECTION}
+            )).all()
+            vectors = [(row[0], row[1], row[2]) for row in vec_rows]
+        except Exception as exc:  # noqa: BLE001  报告里写"跳过"，不影响 data/ 与记忆的对账
+            print(f"! 向量对账跳过（读 langchain_pg_embedding 失败：{type(exc).__name__}）")
+            vectors = []
     for doc_id, file_path, uploader_id, kb_id, kb_owner_id in rows:
-        text = str(file_path or "").strip()
-        if not text:
+        # 变量名不能叫 text —— 会把上面 import 的 sqlalchemy.text 遮蔽掉，
+        # 于是下面那句 text(_VECTOR_ORPHAN_SQL) 变成"调用一个字符串"，
+        # 异常被 except Exception 咽掉，症状是向量对账**永远静默跳过**（本次基于类型检查才发现）
+        stored = str(file_path or "").strip()
+        if not stored:
             continue
-        live.add(Path(text).resolve())
-        ext = Path(text).suffix.lstrip(".")
+        live.add(Path(stored).resolve())
+        ext = Path(stored).suffix.lstrip(".")
         try:
             expected = document_storage_path(kb_owner_id, uploader_id, kb_id, doc_id, ext)
         except ValueError:
             expected = ""  # 历史脏数据里的 id/扩展名不合规则，只按 file_path 认
-        if expected and Path(expected).resolve() != Path(text).resolve():
-            drift.append((text, expected))
-        users = (await db.execute(select(User.id))).all()   # 含软删用户：人还在就不算垃圾
-    # 向量残留单独一段：langchain 的表没装/没建时（纯 SQLite 或没跑过 embedding）不算失败
-    try:
-        vec_rows = (await db.execute(
-            text(_VECTOR_ORPHAN_SQL), {"collection": settings.DOCUMENT_VECTOR_COLLECTION}
-        )).all()
-        vectors = [(row[0], row[1], row[2]) for row in vec_rows]
-    except Exception as exc:  # noqa: BLE001  报告里会写"跳过"，不影响 data/ 与记忆的对账
-        print(f"! 向量对账跳过（读 langchain_pg_embedding 失败：{type(exc).__name__}）")
-        vectors = []
+        if expected and Path(expected).resolve() != Path(stored).resolve():
+            drift.append((stored, expected))
     return live, drift, {str(row[0]) for row in users}, vectors
 
 

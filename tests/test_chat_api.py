@@ -17,7 +17,7 @@ import pytest
 from app.db.models import Chunk
 from app.rag import answer as answer_service
 from app.rag.generation import get_registry, reset_registry
-from tests.test_schema_models import _add_doc, _add_kb, _u
+from tests.test_schema_models import _add_doc, _add_kb, _need, _u
 
 BASE = "/api/v1/aichat"
 
@@ -207,7 +207,7 @@ def test_会话列表_只看到自己的并按最后发言排序(client, logged_
     async def _touch(session):
         from app.db.crud import chat_crud
 
-        row = await chat_crud.get_session(_u(mine), _u(logged_in["user_id"]), session)
+        row = _need(await chat_crud.get_session(_u(mine), _u(logged_in["user_id"]), session))
         await chat_crud.append_message(row, "user", "先打个招呼", session)
 
     run(_touch)
@@ -588,7 +588,7 @@ def test_停止接口_没有在生成时也算成功(client, logged_in):
 
 def test_停止接口_真的取消在跑的那一路并统计字数(client, logged_in):
     cid = make_conversation(client, logged_in["headers"])
-    generation = get_registry().acquire(logged_in["user_id"], cid)
+    generation = _need(get_registry().acquire(logged_in["user_id"], cid))
     generation.add_chars(42)
 
     body = assert_envelope(client.post(f"{BASE}/conversations/{cid}/stop", headers=logged_in["headers"]), 200)
@@ -606,7 +606,8 @@ def test_停止接口_越权404(client, logged_in, other_headers):
     cid = make_conversation(client, logged_in["headers"])
     get_registry().acquire(logged_in["user_id"], cid)
     assert_envelope(client.post(f"{BASE}/conversations/{cid}/stop", headers=other_headers), 404)
-    assert get_registry().get(logged_in["user_id"], cid).is_cancelled is False, "别人的 stop 不该生效"
+    holder = _need(get_registry().get(logged_in["user_id"], cid))
+    assert holder.is_cancelled is False, "别人的 stop 不该生效"
 
 
 # --------------------------------------------------------------------------

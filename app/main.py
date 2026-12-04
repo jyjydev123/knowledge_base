@@ -9,7 +9,9 @@
 """
 
 import logging
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -91,9 +93,21 @@ async def business_error_handler(request: Request, exc: BusinessError):
     return _envelope(exc.status, exc.msg, exc.data)
 
 
-def _clean_errors(errors: list[dict]) -> list[dict]:
-    """pydantic 的 errors() 里 ctx 可能带异常对象，不能直接 json 序列化"""
-    cleaned = []
+# 参数类型按**上游的声明**收，不按"我们知道的运行时"收：
+#   fastapi.exceptions.ValidationException.errors() 标的是 Sequence[Any]
+#   （RequestValidationError 只是继承它：__init__ 收进去什么就还什么，见 self._errors）。
+# 运行时它确实是个 list[dict]，所以原来写 list[dict] 也能跑 —— 但那等于让类型检查器相信
+# "任何序列都是列表"（序列没有 append、还可能来自别处），于是 basedpyright 报
+# reportArgumentType。改成收 Sequence 之后红线消失，而且**没有放松任何检查**：
+# 函数体只用到 for 与 .get()，对 Sequence 完全成立。
+def _clean_errors(errors: Sequence[Any]) -> list[dict[str, str]]:
+    """把校验错误收成可 json 序列化的形状
+
+    为什么必须过这一遍：errors() 里的 ctx 可能挂着异常对象、input 可能是任意输入值，
+    原样丢进 JSONResponse 会在**响应阶段**抛 TypeError —— 一个 422 变成 500。
+    这里只留四个字段并统统 str()，宁可少给信息也不给不可序列化的东西。
+    """
+    cleaned: list[dict[str, str]] = []
     for err in errors:
         cleaned.append(
             {

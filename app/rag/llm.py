@@ -34,6 +34,7 @@ SUMMARY_SYSTEM_PROMPT = (
 def _chat_model(model: str, temperature: float):
     """按 (model, temperature) 缓存客户端；连接池在客户端内部，别每轮 new 一个"""
     from langchain_openai import ChatOpenAI
+    from pydantic import SecretStr
 
     if not settings.llm_ready:
         raise MemoryNotConfiguredError(
@@ -41,7 +42,9 @@ def _chat_model(model: str, temperature: float):
         )
     return ChatOpenAI(
         model=model,
-        api_key=settings.LLM_API_KEY,
+        # langchain 1.x 的构造签名要 SecretStr（内部本来也会包一层），传裸串运行时等价，
+        # 但检查器判类型不匹配 —— 显式包一次，顺带避免密钥被 repr 出来
+        api_key=SecretStr(settings.LLM_API_KEY),
         base_url=settings.LLM_BASE_URL,
         temperature=temperature,
         timeout=settings.LLM_TIMEOUT_SECONDS,

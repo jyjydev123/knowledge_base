@@ -8,6 +8,7 @@
 
 import logging
 import re
+from typing import Literal
 
 import pytest
 
@@ -43,7 +44,16 @@ def restore_global_logging():
         setattr(settings, key, value)
 
 
-def configure(tmp_path, *, to_file=True, to_console=False, level="INFO", max_bytes=4 * 1024 * 1024):
+# level 直接标成配置里那个 Literal：LOG_LEVEL 在启动时就要挡住错值，
+# 这里标宽成 str 就得在函数体里为类型问题做额外交代
+def configure(
+    tmp_path,
+    *,
+    to_file: bool = True,
+    to_console: bool = False,
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO",
+    max_bytes: int = 4 * 1024 * 1024,
+):
     """按临时目录配一次，返回 (摘要, 日志文件路径)
 
     maxBytes 默认给足 4MB：一条 traceback 就有十几 KB，设小了会在断言之前
@@ -157,7 +167,8 @@ def test_request_id_filter_fills_missing_field():
     token = logging_conf.bind_request_id("fixed-id")
     try:
         assert logging_conf.RequestIdFilter().filter(record) is True
-        assert record.request_id == "fixed-id"
+        # request_id 是这个 filter 当场挂到 LogRecord 上的动态属性（库里当然没有）
+        assert getattr(record, "request_id", None) == "fixed-id"
     finally:
         logging_conf.reset_request_id(token)
 

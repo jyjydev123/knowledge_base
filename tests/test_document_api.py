@@ -1,5 +1,7 @@
 """文档接口测试：/documents 的上传、列表、删除"""
 
+import uuid
+
 import pytest
 
 from sqlalchemy import func
@@ -110,7 +112,8 @@ def test_pagination(client, logged_in, run):
 
 
 # ---------------- DELETE /documents/delete/{document_id} ----------------
-def canonical_file_path(user_id: str, kb_id: str, document_id) -> str:
+# 调用点一半传 str（接口返回的 id）、一半传 UUID（ORM 对象），拼 f-string 都一样
+def canonical_file_path(user_id: str, kb_id: str | uuid.UUID, document_id: str | uuid.UUID) -> str:
     """document_storage_path 的「库主人自己上传」分支：{root}/{owner}/{kb_id}/{doc_id}.md
 
     根目录一律现取 data_root()：测试车道把它指到 data/test-run（见 tests/conftest.py），

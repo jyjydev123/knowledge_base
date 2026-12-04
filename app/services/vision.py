@@ -67,15 +67,19 @@ def _chat_model(model: str, base_url: str, key_digest: int, timeout: int):
     缓存 key 里放的是 key 的 hash 而不是 key 本身 —— 不能让明文密钥常驻 dict 键里。
     """
     from langchain_openai import ChatOpenAI
+    from pydantic import SecretStr
 
     return ChatOpenAI(
         model=model,
-        api_key=settings.vision_api_key,
+        api_key=SecretStr(settings.vision_api_key or ""),
         base_url=base_url,
         temperature=0.0,            # 转录要稳定，不要创作
         timeout=timeout,
         max_retries=1,              # 图片解析在后台任务里，重试一次足够，别把配额烧光
-        max_tokens=settings.VISION_MAX_TOKENS,
+        # 字段叫 max_tokens，但 langchain 1.x 给它的**构造别名**是 max_completion_tokens
+        # （populate_by_name=True，两种写法运行时等价，实测 .max_tokens 都拿到值）；
+        # 按签名里的名字传，检查器才认
+        max_completion_tokens=settings.VISION_MAX_TOKENS,
     )
 
 
