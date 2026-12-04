@@ -31,7 +31,7 @@ from app.db.crud import chat_crud
 from app.db.models import ChatMessage, ChatRole, ChatSession
 from app.rag.memory import session as session_mod
 from app.rag.memory.base import MemoryItem
-from app.rag.memory.context import ChatContext, build_context
+from app.rag.memory.context import GUARDRAIL_PROMPT, ChatContext, build_context
 from app.rag.memory.store import LongTermMemory, get_long_term_memory
 from app.services.text_metrics import estimate_tokens
 
@@ -95,6 +95,7 @@ async def load_context(
     documents_text: str = "",
     top_k: int | None = None,
     store: LongTermMemory | None = None,
+    system_prompt: str | None = None,
 ) -> ChatContext | None:
     """拼出这一轮真正发给模型的上下文（历史从库里读 + 长期记忆语义检索）
 
@@ -126,6 +127,8 @@ async def load_context(
         history=[
             session_mod.ChatMessage(role=message.role, content=message.content) for message in window
         ],
+        # 打法不同只是"怎么答"不同，材料顺序一条都不改（见 app/rag/prompts.py 硬规矩 1）
+        system_prompt=system_prompt or GUARDRAIL_PROMPT,
     )
 
 
@@ -224,7 +227,10 @@ async def _fold_window(session: ChatSession, db: AsyncSession) -> tuple[int, int
         if not folded:
             break
         watermark = int(folded[-1].seq)
-        session = await chat_crud.save_summary(session, new_summary, db, upto_seq=watermark)
+        saved = await chat_crud.save_summary(session, new_summary, db, upto_seq=watermark)
+        if saved is None:
+            break   # 会话在折叠途中被删（并发点了删除）：已经写进去的那几轮不算失败，停下就是正确状态
+        session = saved
         total_compressed += compressed
     return total_compressed, watermark
 

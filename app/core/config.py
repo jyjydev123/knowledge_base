@@ -152,7 +152,7 @@ class Settings(BaseSettings):
     #            以前 pgvector 连不上会自动退 local，那等于"生产上悄悄换了套记忆存储"，
     #            两份数据两套行为，是最难发现的一类问题；现在连不上就明确不记（见 memory_lane_block_reason）。
     MEMORY_BACKEND: Literal["local", "pgvector", "off"] = "pgvector"
-    MEMORY_DIR: str = "var/memory"     # 注意在 var/：这是派生物，不是知识库文件
+    MEMORY_DIR: str = "var/memory"     # 注意在 var/：这是派生物，不是知识库文件（导出的回答同理，见 EXPORT_DIR）
     MEMORY_TOP_K: int = 3
     MEMORY_SCORE_THRESHOLD: float = 0.5    # 低于这个相似度不进 prompt；调高会漏，调低会混噪音
     MEMORY_DEDUP_THRESHOLD: float = 0.95   # 高于这个相似度不再重复写
@@ -163,6 +163,11 @@ class Settings(BaseSettings):
     # 知识库文档向量的 collection（与记忆分开，见 app/rag/memory/save.py 的说明）
     DOCUMENT_VECTOR_COLLECTION: str = "kb_documents"
     VECTOR_INDEX_BATCH_SIZE: int = 64
+    # 上传/重新索引成功后**立刻**给这篇文档烧 embedding（默认关：填了 key 也不该悄悄开始花钱）。
+    # 关掉时向量库要靠 scripts/index_documents.py 手动建。为什么这个开关值得注意：
+    # 从没跑过脚本的库在 vector/hybrid 车道上是**全空**的，症状是"刚传的文件问不到"，
+    # 而 documents.status 一路显示 indexed，日志里一条线索都没有。
+    DOCUMENT_VECTOR_INDEX_ON_UPLOAD: bool = False
 
     # ---------------- 上传限制（手机端必须卡死）----------------
     # 为什么不是"前端限制了就行"：客户端的限制只是体验优化，服务端才是唯一有效的闸。
@@ -253,6 +258,27 @@ class Settings(BaseSettings):
     RETRIEVAL_LANE: Literal["keyword", "vector", "hybrid"] = "keyword"
     # 向量召回的相似度下限（COSINE 归一到 0~1，0=不过滤）。调高会漏，调低会混噪音进来。
     RETRIEVAL_MIN_SCORE: float = 0.0
+
+    # ---------------- 回答打法（answer mode：只读库 / 分析 / 总结）----------------
+    # 三种提示词见 app/rag/prompts.py。为什么默认开自动判断：用户不知道该选哪个才是常态，
+    # 判错的代价只是"多读几块/多花点 token"，前端随时能一键改回；
+    # 关掉它就是"系统别替我决定打法"的部署口径，此时统一用 ANSWER_MODE_DEFAULT。
+    ANSWER_MODE_AUTO: bool = True
+    ANSWER_MODE_DEFAULT: str = "kb"      # 判不出来 / 关掉自动时用哪个：kb / analyze / summary
+    # 总结打法比默认多召回几块（44 块的培养方案只召回 4 块一定写成流水账）。
+    # 这里给的是**上限保护**：实际 top_k = CHAT_RETRIEVAL_TOP_K + 打法的 top_k_bonus。
+    ANSWER_TOP_K_CEILING: int = 12
+
+    # ---------------- 回答导出（总结要落成文件）----------------
+    # 落在 var/exports（派生物），**不是 data/**：data/ 只装知识库原件，这条规矩写在
+    # app/services/process_document.py 顶部。导出的东西随时能从库里重生成，删了不心疼。
+    EXPORT_DIR: str = "var/exports"
+    EXPORT_RETENTION_DAYS: int = 7       # 写新文件时顺手清掉过期的（本地跑没人管磁盘会涨）
+    EXPORT_MAX_CHARS: int = 200000       # 一条回答导出上限，防止把整本书塞进 docx
+    # pdf 车道的实现方式：auto = 有 LibreOffice 就用它转（本机实测可用），没有再看 reportlab，
+    # 两个都没有就明确报「PDF 车道未就绪」而不是返回一个坏文件。
+    EXPORT_PDF_ENGINE: Literal["auto", "soffice", "reportlab", "disabled"] = "auto"
+    EXPORT_PDF_TIMEOUT_SECONDS: int = 90  # soffice 冷启动要几秒，别和模型超时混成一个数
 
     CHAT_STREAM_HEARTBEAT_SECONDS: float = 15.0  # 0=不发心跳；反代/手机的空闲超时一般 30~60s
     CHAT_AUTO_TITLE_CHARS: int = 30        # 首轮用问题自动命名时截取多少个字符

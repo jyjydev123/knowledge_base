@@ -58,8 +58,27 @@ export function setLastUsername(name: string): void {
  * 读写都必须静默失败（隐私模式里 localStorage 直接抛，不能连累页面白屏）。
  */
 
+const ANSWER_MODE_KEY = 'kb.answer_mode'
+
 const NOTE_DRAFT_KEY = 'kb.note_draft'
 const NOTE_KB_KEY = 'kb.note_kb'
+
+/** 上一轮选的回答打法（'auto' 是默认，不存也行，存了下次进来不用重选） */
+export function getAnswerMode(): string {
+  try {
+    return localStorage.getItem(ANSWER_MODE_KEY) ?? 'auto'
+  } catch {
+    return 'auto'
+  }
+}
+
+export function setAnswerMode(mode: string): void {
+  try {
+    localStorage.setItem(ANSWER_MODE_KEY, mode)
+  } catch {
+    /* 忽略 */
+  }
+}
 
 export interface NoteDraft {
   title: string

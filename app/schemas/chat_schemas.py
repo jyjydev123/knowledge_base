@@ -13,8 +13,14 @@
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+# 三种回答打法 + auto（见 app/rag/prompts.py）。导出格式三选一（见 app/services/exporter.py）。
+AnswerModeIn = Literal["auto", "kb", "analyze", "summary"]
+AnswerModeOut = Literal["kb", "analyze", "summary"]
+ExportFormat = Literal["md", "docx", "pdf"]
 
 # 与会话表默认标题保持一致：首轮问答靠它判断"这个会话还没命名过"
 DEFAULT_CHAT_TITLE = "新对话"
@@ -126,6 +132,12 @@ class ChatAskRequest(BaseModel):
         default=None, description="本轮是否落长期记忆；留空按 MEMORY_AUTO_WRITE，传 false 可临时关掉"
     )
     auto_title: bool = Field(default=True, description="首轮问答时是否用问题自动命名会话")
+    answer_mode: AnswerModeIn = Field(
+        default="auto",
+        description="回答打法：auto=按问句判断（有「总结/汇总」走总结、有「分析/对比/为什么」走分析，"
+                    "都没有就只读知识库）；kb=只读知识库；analyze=分析思考（资料外推理单列，"
+                    "缺的信息写清该去哪个接口/文档取）；summary=总结成文（可直接导出 md/docx/pdf）",
+    )
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -146,8 +158,38 @@ class ChatAnswerOut(BaseModel):
     retrieval_mode: str = Field(
         description="实际生效的检索车道: keyword / vector / hybrid / none / no_scope / no_terms / disabled",
     )
+    answer_mode: AnswerModeOut = Field(default="kb", description="这轮实际用的回答打法")
+    answer_mode_source: Literal["request", "auto", "default"] = Field(
+        default="auto", description="打法怎么定的：request=你指定的 / auto=按问句判断 / default=系统默认"
+    )
     stopped: bool = Field(default=False, description="是否被 /stop 中断（非流式车道恒为 false）")
     turn: dict = Field(default_factory=dict, description="本轮落库结果：消息数、窗口 token 等")
+
+
+class ChatExportIn(BaseModel):
+    """导出这条回答（默认最后一条助手消息）
+
+    没有 user_id：身份只认 Authorization；message_id 必须属于这个会话，否则 404。
+    title 只影响文件名与文档标题，会被消毒（去路径分隔符、限 80 字）。
+    """
+
+    format: ExportFormat = Field(default="md", description="导出格式，三选一")
+    message_id: uuid.UUID | None = Field(
+        default=None, description="要导出哪条助手消息；留空=这个会话最后一条助手消息"
+    )
+    title: str | None = Field(default=None, max_length=120, description="文档标题/文件名，留空用会话标题")
+    answer_mode: AnswerModeOut | None = Field(
+        default=None, description="只是写进导出文件头部的说明文字，留空则不写"
+    )
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    @field_validator("title")
+    @classmethod
+    def _title_clean(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            return None
+        return value
 
 
 class ChatStopOut(BaseModel):

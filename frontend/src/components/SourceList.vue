@@ -27,9 +27,14 @@ const laneType: Record<string, 'default' | 'info' | 'success'> = {
         <div v-for="source in props.sources" :key="source.chunk_id" class="sources__item">
           <div class="sources__head">
             <span class="sources__title">{{ sourceLabel(source) }}</span>
-            <NTag size="tiny" :bordered="false" :type="laneType[source.lane ?? ''] ?? 'default'">
-              {{ source.lane === 'vector' ? '语义' : source.lane === 'both' ? '双路' : '关键词' }}
-            </NTag>
+            <div class="sources__tags">
+              <NTag v-if="source.matched_by === 'document_name'" size="tiny" :bordered="false" type="warning">
+                按文件名
+              </NTag>
+              <NTag size="tiny" :bordered="false" :type="laneType[source.lane ?? ''] ?? 'default'">
+                {{ source.lane === 'vector' ? '语义' : source.lane === 'both' ? '双路' : '关键词' }}
+              </NTag>
+            </div>
           </div>
           <div class="kb-muted sources__snippet">{{ source.snippet }}</div>
         </div>
@@ -45,6 +50,13 @@ const laneType: Record<string, 'default' | 'info' | 'success'> = {
 
 .sources__item + .sources__item {
   margin-top: 8px;
+}
+
+.sources__tags {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
 }
 
 .sources__head {

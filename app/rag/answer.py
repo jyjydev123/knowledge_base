@@ -28,7 +28,7 @@ from app.core.config import settings
 from app.db.crud import chat_crud
 from app.db.models import ChatRole, ChatSession
 from app.rag import chat as chat_service
-from app.rag import llm, retrieval
+from app.rag import llm, prompts, retrieval
 from app.rag.generation import ActiveGeneration, get_registry
 from app.rag.memory.context import ChatContext
 from app.rag.output.sse import (
@@ -71,6 +71,12 @@ class TurnPlan:
     sources: list[dict] = field(default_factory=list)
     retrieval: dict[str, Any] = field(default_factory=dict)
     needs_title: bool = False
+    # 本轮的回答打法（只读库 / 分析 / 总结）+ 这个打法是怎么定下来的。三样都进 meta：
+    # 用户问「它为什么突然开始分析了」时，前端能直接答"因为你句子里有「总结」"
+    answer_mode: str = "kb"
+    answer_mode_source: str = "default"
+    answer_mode_marker: str = ""
+    answer_mode_label: str = "只读知识库"
 
     @property
     def session_id(self) -> Any:
@@ -86,6 +92,10 @@ class TurnPlan:
             "kb_id": str(self.session.kb_id) if self.session.kb_id else None,
             "model": settings.LLM_MODEL,
             "retrieval": dict(self.retrieval),
+            "answer_mode": self.answer_mode,
+            "answer_mode_label": self.answer_mode_label,
+            "answer_mode_source": self.answer_mode_source,
+            "answer_mode_marker": self.answer_mode_marker,
             "context_tokens": self.context.token_estimate(),
         }
         if generation_id:
@@ -152,22 +162,43 @@ async def build_turn(
     db: AsyncSession,
     *,
     top_k: int | None = None,
+    answer_mode: str | None = None,
 ) -> TurnPlan | None:
-    """把这一轮要发给模型的东西准备好。会话不存在/不属于这个人 → None（路由据此 404）"""
+    """把这一轮要发给模型的东西准备好。会话不存在/不属于这个人 → None（路由据此 404）
+
+    `answer_mode`：用户选的打法，`auto`/留空 = 让系统按问句判断（app/rag/prompts.py）。
+    打法同时决定**检索姿态**（多召回几块 / 强制整篇通读）和**提示词**，两件事必须一起换 ——
+    只换提示词不给够材料，总结就只能编；只给材料不换提示词，还是摘抄。
+    """
     session = await chat_crud.get_session(session_id, user_id, db)
     if session is None:
         return None
+
+    mode, mode_source, mode_marker = prompts.resolve_answer_mode(answer_mode, question)
+    profile = prompts.profile_for(mode)
+    # 调用方显式给了 top_k 就完全尊重它（脚本/搜索页会自己定），只有没给时才按打法加量，
+    # 再加一个天花板保护：总结打法一次召回十几块已经是上限，再多就是拿钱换重复内容
+    want_k = (
+        int(top_k) if top_k else int(settings.CHAT_RETRIEVAL_TOP_K) + profile.top_k_bonus
+    )
+    want_k = max(1, min(want_k, int(settings.ANSWER_TOP_K_CEILING)))
 
     found = retrieval.RetrievedContext()
     if settings.CHAT_RETRIEVAL_ENABLED:
         kb_ids = await resolve_kb_scope(session, user_id, db)
         history_query = await _previous_question(session, user_id, question, db)
         found = await retrieval.retrieve(
-            question, kb_ids=kb_ids, db=db, top_k=top_k, history_query=history_query
+            question,
+            kb_ids=kb_ids,
+            db=db,
+            top_k=want_k,
+            history_query=history_query,
+            force_document_read=profile.force_document_read,
         )
 
     context = await chat_service.load_context(
-        session.id, user_id, question, db, documents_text=found.text, top_k=top_k
+        session.id, user_id, question, db, documents_text=found.text, top_k=want_k,
+        system_prompt=profile.system_prompt,
     )
     if context is None:  # 极端情况：会话刚被别的请求删掉
         return None
@@ -181,6 +212,10 @@ async def build_turn(
         sources=list(found.sources),
         retrieval=found.as_dict(),
         needs_title=(str(session.title or "").strip() == DEFAULT_CHAT_TITLE),
+        answer_mode=mode,
+        answer_mode_source=mode_source,
+        answer_mode_marker=mode_marker,
+        answer_mode_label=profile.label,
     )
 
 
@@ -237,7 +272,9 @@ async def finish_turn(
             titled = await chat_service.rename_chat(
                 plan.session_id, plan.user_id, _title_from_question(plan.question), session
             )
-    result = dict(record or {"appended": 0})
+    # 显式标注：record 的键值本来就有 int（appended）和 str（title）两种，
+    # 不写的话这一行从字面量推出 dict[str,int]，下一行塞 title 就成了类型不匹配
+    result: dict[str, Any] = dict(record or {"appended": 0})
     if titled is not None:
         result["title"] = titled.title
     return result

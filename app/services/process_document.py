@@ -343,8 +343,38 @@ async def process_document(document_id, *, session=None, force: bool = True) -> 
                 "索引偏慢 document_id=%s 大头是%s %.2fs（解析是 CPU 活、写库是往返次数；SQL_ECHO=True 还会再拖一层）",
                 document_id, slowest[0], slowest[1],
             )
+        # 向量化。默认**不在这条链路里烧 embedding**（花钱的活必须显式打开），
+        # 关着的时候向量库靠 scripts/index_documents.py 手动建。
+        # 但无论开不开都要留一行日志：空向量库在 vector/hybrid 车道上表现为"新文件问不到"，
+        # 排查的人第一反应总会怀疑检索层，其实缺的是这一步。
+        vectors = 0
+        if chunk_count:
+            if settings.DOCUMENT_VECTOR_INDEX_ON_UPLOAD:
+                from app.services import vector_index
+
+                t_vector = time.perf_counter()
+                vector_out = await vector_index.index_document(document.id, session=db)
+                vectors = int(vector_out.get("indexed") or 0)
+                if vector_out.get("ok"):
+                    logger.info(
+                        "文档向量化完成 document_id=%s 条数=%d 清理旧向量=%d 耗时=%.2fs",
+                        document_id, vectors, int(vector_out.get("removed") or 0),
+                        time.perf_counter() - t_vector,
+                    )
+                else:
+                    # 失败不改 status：切块已经在库里，关键词车道照常能答
+                    logger.warning(
+                        "文档向量化没做成 document_id=%s（切块已入库，关键词车道不受影响）：%s",
+                        document_id, vector_out.get("reason"),
+                    )
+            else:
+                logger.info(
+                    "跳过向量化 document_id=%s：DOCUMENT_VECTOR_INDEX_ON_UPLOAD=关，"
+                    "要用 vector/hybrid 车道先跑 scripts/index_documents.py --document %s",
+                    document_id, document_id,
+                )
         return {"ok": True, "status": DocStatus.INDEXED, "chunks": chunk_count, "tokens": token_count,
-                "reason": None}
+                "vectors": vectors, "reason": None}
 
     if session is not None:
         return await _run(session)

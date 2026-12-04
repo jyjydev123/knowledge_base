@@ -49,6 +49,8 @@ _CJK_RUN = re.compile(r"[一-鿿㐀-䶿]+")
 
 MAX_QUERY_TERMS = 12          # 送给 SQL 的词数（与 chunk_crud.search_chunks 的上限一致）
 HITS_PER_DOCUMENT = 2         # 每篇文档的**下限**配额（实际值见 per_document_cap）
+NAME_MATCH_TERMS = 6          # 拿几个词去匹配标题/文件名（extract_terms 已按词长排过序）
+NAMED_DOC_CHUNK_LIMIT = 3     # 被点名的文档先给前几块；整篇是通读车道的事
 
 
 def count_documents(rows: list[dict]) -> int:
@@ -92,6 +94,7 @@ class RetrievedContext:
     candidate_total: int = 0    # DB/向量库里命中的候选块数（截断前）
     fallback: str = ""          # 非空 = 向量车道不可用已退回关键词，这里带原因；空 = 没降级
     document_read: dict[str, Any] | None = None   # 非空 = 这轮走的是"整篇通读"，这里说读了哪一篇
+    named_documents: list[str] = field(default_factory=list)  # 这轮按标题/文件名点名命中了哪几篇
     query_used: str = ""        # 实际拿去检索的串（追问时会被上一轮问题补全），排查召回脱靶用
 
     def as_dict(self) -> dict[str, Any]:
@@ -104,6 +107,7 @@ class RetrievedContext:
             "chars": len(self.text),
             "fallback": self.fallback,
             "document_read": self.document_read,
+            "named_documents": list(self.named_documents),
             "query_used": self.query_used[:200],
         }
 
@@ -143,17 +147,32 @@ def extract_terms(question: str, *, max_terms: int = MAX_QUERY_TERMS) -> list[st
 
     # 词长的排在前面：SQL 里只取前 MAX_QUERY_TERMS 个，长的更有信息量
     terms.sort(key=lambda item: (-len(item), item))
-    return terms
+    if terms:
+        return terms
+
+    # 一个词都没剩下 = 整句话只有一个字（"喵"）。测小文件时这种问法最多，
+    # 按老规矩丢掉就变成 mode=no_terms → 回「资料库里没有」，可库里明明有那个字。
+    # 只在**没有任何其他词**时才放宽到单字：单字 ILIKE 命中率极高，平时绝不能混进来当噪声。
+    return [char for char in text if _CJK_RUN.match(char)][:2]
 
 
-def score_content(content: str, terms: list[str], *, heading: str = "", title: str = "") -> float:
+def score_content(
+    content: str,
+    terms: list[str],
+    *,
+    heading: str = "",
+    title: str = "",
+    filename: str = "",
+) -> float:
     """词频算分：命中次数 × 词长权重，标题/小标题命中额外加权
 
     为什么不用真余弦：那是 embedding 的活。这里要的是"资料里有没有这几个字"，
     一个便宜、确定、能单测的启发式比半吊子的 TF-IDF 更好维护。
     """
     body = (content or "").lower()
-    meta = f"{heading or ''} {title or ''}".lower()
+    # 文件名也要算进 meta：用户照着文件名提问时，title 可能是"test"而 filename 是"test.md"，
+    # 只看 title 的话「按文件名命中」的块会因为算不出分而被 rank_hits 丢掉。
+    meta = f"{heading or ''} {title or ''} {filename or ''}".lower()
     score = 0.0
     for term in terms:
         hits = body.count(term)
@@ -172,7 +191,8 @@ def rank_hits(hits: list[dict], terms: list[str], *, top_k: int) -> list[dict]:
             hit.get("content") or "",
             terms,
             heading=hit.get("heading") or "",
-            title=hit.get("document_title") or hit.get("document_filename") or "",
+            title=hit.get("document_title") or "",
+            filename=hit.get("document_filename") or "",
         )
         scored.append((value, index, hit))  # index 兜底：同分时保持 DB 返回顺序，结果可复现
     scored.sort(key=lambda item: (-item[0], item[1]))
@@ -215,6 +235,10 @@ def format_references(picked: list[dict], *, max_chars: int, snippet_chars: int)
             located.append(f"第{hit['page']}页")
         if hit.get("heading"):
             located.append(str(hit["heading"]))
+        if hit.get("name_matched"):
+            # 写给模型看：这块是靠**文件名**进来的，正文里可能一个检索词都没有，
+            # 所以"资料里没有你问的那个词"不等于"这篇文档不存在"。
+            located.append("按文件名命中")
         block = " · ".join(located) + "\n" + snippet
 
         if blocks and used + len(block) > max_chars:
@@ -233,6 +257,8 @@ def format_references(picked: list[dict], *, max_chars: int, snippet_chars: int)
                 "title": hit.get("document_title") or hit.get("document_filename") or "",
                 "score": hit.get("score", 0),
                 "lane": hit.get("lane") or "",   # keyword / vector / both：出处之外再带一个"怎么找到的"
+                # 这块是靠正文命中还是靠文件名点名进来的（前端引用角标旁边会显示）
+                "matched_by": "document_name" if hit.get("name_matched") else "content",
                 "snippet": snippet,
             }
         )
@@ -245,6 +271,9 @@ DOC_READ_MARKERS = (
     "有哪些", "都有哪", "有什么", "讲了什么", "说了什么", "写了什么", "包含哪些", "包括哪些",
     "总结一下", "概括", "全文", "整篇", "整个", "全篇", "目录", "章节", "清单", "列出",
     "都有哪些", "介绍一下", "整体", "主要内容", "讲了啥", "说了啥",
+    # 2026-11-30 真库实测漏掉的一批：「我的 test 那个文件里面写什么了」当时判 False，
+    # 于是只给 4 个片段而不是那篇几百字的小文件全文 —— 「写/内容」类问法必须算全貌。
+    "写什么", "写了啥", "写啥", "写的内容", "什么内容", "内容是什么", "内容是啥", "有什么内容",
 )
 
 
@@ -271,6 +300,103 @@ def dominant_document(rows: list[dict]) -> tuple[str, int, float]:
     total = sum(counts.values())
     doc_id = max(counts.items(), key=lambda item: (item[1], item[0]))[0]
     return doc_id, counts[doc_id], counts[doc_id] / total
+
+
+def target_document(named: list[dict], candidates: list[dict], *, min_share: float) -> tuple[str, str]:
+    """这轮该整篇读哪一篇 -> (document_id, 原因)。返回空串 = 不该通读，老实走片段
+
+    三条判据，按可信度从高到低：
+      1. 只点名了一篇 —— 「test 那个文件写了什么」是最强的意图信号，
+         **不再要求候选占比**（小文件只有两块，占比永远算不过旁边那本书）；
+      2. 点名了好几篇（标题都撞上同一个词）—— 意图不明确，只在这几篇里按候选数分摊，
+         够独大才读，否则宁可回去走片段；
+      3. 一篇都没点名 —— 原来的主导文档判据（占比 >= min_share）。
+
+    原因字符串原样进日志：线上最常问的是「为什么没读全文」，
+    没有这一句就只能靠读代码猜是哪一条闸门拦的。
+    """
+    named_ids: list[str] = []
+    for item in named or []:
+        key = str(item.get("document_id") or "")
+        if key and key != "None" and key not in named_ids:
+            named_ids.append(key)
+
+    if len(named_ids) == 1:
+        return named_ids[0], "named"
+
+    pool = candidates
+    label = "dominant"
+    if len(named_ids) > 1:
+        pool = [hit for hit in candidates if str(hit.get("document_id") or "") in set(named_ids)]
+        label = "named_dominant"
+
+    doc_id, _hits, share = dominant_document(pool)
+    if doc_id and share >= float(min_share):
+        return doc_id, label
+    return "", ("no_candidates" if not doc_id else f"share_too_low:{share:.2f}")
+
+
+def merge_named_rows(keyword_rows: list[dict], named_rows: list[dict]) -> list[dict]:
+    """把"按文件名点名"的块并进正文候选：同一个块只留一份，并且补上 name_matched 标记
+
+    不去重的话同一个 chunk_id 会在【参考资料】里出现两遍，前端角标 [1][2] 指同一段文字，
+    看上去就像检索坏了。
+    """
+    named_ids = {str(row.get("chunk_id")) for row in named_rows}
+    merged = [dict(hit, name_matched=True) if str(hit.get("chunk_id")) in named_ids else hit
+            for hit in keyword_rows]
+    have = {str(hit.get("chunk_id")) for hit in merged}
+    return merged + [row for row in named_rows if str(row.get("chunk_id")) not in have]
+
+
+def prioritise_named_hits(merged: list[dict], named_rows: list[dict], *, top_k: int) -> list[dict]:
+    """用户点名的那几块排在最前（vector/hybrid 车道专用）
+
+    为什么向量车道也要管这件事：向量库里没有这篇文档的向量（还没跑过 index_documents.py）
+    的时候，语义车道会老老实实返回空，于是"我刚传的文件"又一次变成"资料库里没有"。
+    点名是**确定性**信号，不该被一次 embedding 的结果否掉。
+    """
+    if not named_rows:
+        return merged[: int(top_k)]
+    picked: list[dict] = []
+    seen: set[str] = set()
+    for hit in list(named_rows) + list(merged):
+        key = str(hit.get("chunk_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        copied = dict(hit)
+        copied.setdefault("name_matched", bool(hit.get("name_matched")))
+        picked.append(copied)
+        if len(picked) >= int(top_k):
+            break
+    return picked
+
+
+def whole_document_source(rows: list[dict], document_id: str, info: dict[str, Any]) -> dict:
+    """整篇通读时给前端的**唯一**一条出处
+
+    为什么通读了就要把片段引用换掉：模型这轮拿到的是整篇正文，而引用列表还写着"
+    命中的那 4 块"，前端于是显示"引了 4 段"—— 两边说的根本不是一件事，
+    用户按角标点回原文还会被带到和答案无关的页。
+    """
+    mine = [hit for hit in rows if str(hit.get("document_id")) == str(document_id)]
+    first = mine[0] if mine else {}
+    title = str(info.get("title") or first.get("document_title") or first.get("document_filename") or "文档")
+    return {
+        "index": 1,
+        "document_id": str(document_id),
+        "chunk_id": str(first.get("chunk_id") or ""),
+        "kb_id": str(first.get("kb_id") or ""),
+        "chunk_seq": int(first.get("seq") or 0),
+        "page": first.get("page"),
+        "heading": f"整篇 {info.get('chunks')} 块 / {info.get('chars')} 字",
+        "title": title,
+        "score": round(max([float(hit.get("score") or 0) for hit in mine], default=0.0), 3),
+        "lane": str(first.get("lane") or "keyword"),
+        "matched_by": "document_name" if first.get("name_matched") else "document_read",
+        "snippet": f"本轮通读了整篇《{title}》（不是片段），回答依据的是全文顺序。",
+    }
 
 
 def document_title_of(rows: list[dict], document_id: str) -> str:
@@ -511,6 +637,7 @@ async def retrieve(
     top_k: int | None = None,
     lane: str | None = None,
     history_query: str = "",
+    force_document_read: bool = False,
 ) -> RetrievedContext:
     """按可读库范围检索参考资料，走哪条车道由 settings.RETRIEVAL_LANE（或参数 lane）决定。
 
@@ -558,16 +685,33 @@ async def retrieve(
         else:
             keyword_rows = await chunk_crud.search_chunks(scope, terms, db, candidate_limit=max(limit * 10, 40))
 
+    # 用户是照着文件名提问的那种：正文里一个检索词都没有，光靠 ILIKE 正文永远找不到这篇
+    named_docs: list[dict] = []
+    named_rows: list[dict] = []
+    if terms:
+        named_docs = await chunk_crud.find_documents_by_terms(scope, terms[:NAME_MATCH_TERMS], db)
+        if named_docs:
+            named_raw = await chunk_crud.list_chunks_by_document_ids(
+                [item["document_id"] for item in named_docs],
+                scope,
+                db,
+                per_document=NAMED_DOC_CHUNK_LIMIT,
+            )
+            named_rows = [dict(row, lane="keyword") for row in named_raw]
+            keyword_rows = merge_named_rows(keyword_rows, named_rows)
+
     if wanted == "keyword":
         picked = [dict(hit, lane="keyword") for hit in rank_hits(keyword_rows, terms, top_k=limit)]
     else:
         vector_picked = rank_vector_hits(vector_rows, top_k=limit)
         keyword_picked = rank_hits(keyword_rows, terms, top_k=limit) if keyword_rows else []
-        picked = (
+        merged = (
             vector_picked
             if wanted == "vector" and not fallback
             else merge_lane_hits(vector_picked, keyword_picked, top_k=limit)
         )
+        # 点名的块排在最前：向量库还没建（或这条压根召不回）时，"我新传的文件"不能又变成"没有资料"
+        picked = prioritise_named_hits(merged, named_rows, top_k=limit)
 
     text, sources = format_references(
         picked,
@@ -579,16 +723,30 @@ async def retrieve(
     # 这条车道是**增益路径**，不是新默认，宁可不读也不能读错文档。
     document_read: dict[str, Any] | None = None
     candidates = vector_rows + keyword_rows
-    if settings.CHAT_DOC_READ_ENABLED and candidates and wants_document_read(search_text):
-        doc_id, doc_hits, share = dominant_document(candidates)
-        if doc_id and share >= float(settings.CHAT_DOC_READ_MIN_SHARE):
+    # force_document_read 来自回答打法（summary）：要成文就得看全篇，
+    # 不能因为用户那句里没写"总结/全文"这类特征词就只给 4 个片段。
+    if (
+        settings.CHAT_DOC_READ_ENABLED
+        and candidates
+        and (force_document_read or wants_document_read(search_text))
+    ):
+        doc_id, reason = target_document(
+            named_docs, candidates, min_share=float(settings.CHAT_DOC_READ_MIN_SHARE)
+        )
+        if doc_id:
             outcome = await read_document(doc_id, db, title=document_title_of(candidates, doc_id))
             if outcome is not None:
                 text, document_read = outcome
+                sources = [whole_document_source(candidates, doc_id, document_read)]
                 logger.info(
-                    "整篇通读车道 document_id=%s 块数=%s 字数=%s（候选占比 %.2f）",
-                    document_read["document_id"], document_read["chunks"], document_read["chars"], share,
+                    "整篇通读车道 document_id=%s 块数=%s 字数=%s（选篇依据 %s）",
+                    document_read["document_id"], document_read["chunks"], document_read["chars"], reason,
                 )
+            else:
+                logger.info("想整篇通读 document_id=%s 但预算不够（%s 字/%s 块的上限），退回片段",
+                            doc_id, settings.CHAT_DOC_READ_MAX_CHARS, settings.CHAT_DOC_READ_MAX_CHUNKS)
+        else:
+            logger.info("没有整篇通读：%s", reason)
 
     mode = "doc_read" if document_read else (effective_mode(picked) if text else "none")
     return RetrievedContext(
@@ -600,6 +758,7 @@ async def retrieve(
         candidate_total=len(vector_rows) + len(keyword_rows),
         fallback=fallback,
         document_read=document_read,
+        named_documents=[str(item.get("title") or item.get("filename") or "") for item in named_docs],
         query_used=search_text,
     )
 
@@ -615,6 +774,10 @@ __all__ = [
     "retrieve",
     "score_content",
     "search_vectors",
+    "merge_named_rows",
+    "prioritise_named_hits",
+    "target_document",
+    "whole_document_source",
     "vector_filter",
     "vector_lane_block_reason",
 ]

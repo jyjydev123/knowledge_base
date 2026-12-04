@@ -21,7 +21,15 @@
 
 import { API_BASE, ApiError } from './client'
 import { getToken } from '@/utils/storage'
-import type { ChatAnswerOut, Envelope, RetrievalInfo, SourceItem, StreamErrorPayload, StreamMeta } from './types'
+import type {
+  AnswerMode,
+  ChatAnswerOut,
+  Envelope,
+  RetrievalInfo,
+  SourceItem,
+  StreamErrorPayload,
+  StreamMeta,
+} from './types'
 
 export interface StreamHandlers {
   onMeta?: (meta: StreamMeta) => void
@@ -38,6 +46,8 @@ export interface AskStreamOptions {
   signal?: AbortSignal
   topK?: number
   writeMemory?: boolean
+  /** 本轮打法，缺省 auto（后端按问句判断） */
+  answerMode?: AnswerMode
 }
 
 /** 把 SSE 文本块按空行切成帧，逐字段解析。独立出来才能单测（前端没有测试框架时至少能手动喂样本） */
@@ -80,7 +90,7 @@ function parseFrame(block: string): SseFrame | null {
 }
 
 export async function askStream(options: AskStreamOptions): Promise<void> {
-  const { conversationId, question, handlers, signal, topK, writeMemory } = options
+  const { conversationId, question, handlers, signal, topK, writeMemory, answerMode } = options
   const token = getToken()
 
   const response = await fetch(`${API_BASE}/aichat/conversations/${conversationId}/chat`, {
@@ -95,6 +105,8 @@ export async function askStream(options: AskStreamOptions): Promise<void> {
       stream: true,
       ...(topK ? { top_k: topK } : {}),
       ...(writeMemory === undefined ? {} : { write_memory: writeMemory }),
+      // 打法默认 auto（后端按问句判断）。显式传一个值就锁定它，别让系统替用户猜
+      answer_mode: answerMode ?? 'auto',
     }),
     signal,
   })
@@ -173,15 +185,16 @@ export function describeRetrieval(retrieval?: RetrievalInfo): string {
     disabled: '检索已关闭',
   }
   // 通读车道单独说：这时候"命中几条资料"是没有意义的数字，用户要知道的是读了哪一篇
+  const named = retrieval.named_documents?.length ? `（按文件名点名：${retrieval.named_documents.join('、')}）` : ''
   if (retrieval.mode === 'doc_read') {
     const dr = retrieval.document_read
     const name = dr?.title ? `《${dr.title}》` : '整篇文档'
-    return `整篇通读 ${name} · ${dr?.chunks ?? 0} 块 / ${dr?.chars ?? 0} 字`
+    return `整篇通读 ${name}${named} · ${dr?.chunks ?? 0} 块 / ${dr?.chars ?? 0} 字`
   }
   const base = modeText[retrieval.mode] ?? retrieval.mode
   const hits = retrieval.hits ?? 0
   if (retrieval.fallback) return `${base}（向量车道不可用，已退回：${retrieval.fallback}）`
-  if (hits) return `${base} · ${hits} 条资料 / ${retrieval.candidates ?? 0} 个候选`
+  if (hits) return `${base} · ${hits} 条资料 / ${retrieval.candidates ?? 0} 个候选${named}`
   return base
 }
 

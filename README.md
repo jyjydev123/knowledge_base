@@ -52,7 +52,7 @@
     │       ├── kbrouter.py         # 知识库路由（M0 本体 5 条 + 共享授权 3 条）
     │       ├── documentrouter.py   # 文档路由（上传/图片上传/列表/详情/下载/删除/状态/重索引）
     │       ├── searchrouter.py     # POST /search：纯检索，不叫模型作答（与问答共用同一条检索）
-    │       └── aichatrouter.py     # 对话路由（会话 CRUD + SSE 问答 + 停止 + agent 目录）
+    │       └── aichatrouter.py     # 对话路由（会话 CRUD + SSE 问答 + 停止 + 导出回答 + agent 目录）
     ├── core/
     │   ├── config.py           # .env 配置
     │   ├── security.py         # 密码哈希 + JWT 签发/解析
@@ -77,6 +77,7 @@
         ├── llm.py              # LLM 调用唯一入口（没配 key 自动降级，不让 import 炸）
         ├── chat.py             # 会话**存取**层：chat_sessions/chat_messages 是唯一存储
         ├── answer.py           # 一轮问答的**编排**：范围→检索→上下文→模型→落库（流式/一次性两条车道）
+        ├── prompts.py          # 三种回答打法（只读库 / 分析思考 / 总结成文）的提示词与判定
         ├── retrieval.py        # 检索层（M4 第一版：关键词召回 + 词频算分，形状与向量版一致）
         ├── generation.py       # 在跑的生成注册表（/stop 靠它；进程内，多 worker 有局限）
         ├── output/             # SSE 分帧 + 结构化输出（逐字流式与结构化输出互斥）
@@ -453,7 +454,7 @@ png/webp 保无损（票据小字经不起二次有损压缩），jpg 重编码�
 - `mode` / `lane` / `fallback` / `candidates` 原样透出，前端能分清
   `no_scope`（没有可读库）/ `none`（真没有）/ `disabled`（开关关了）/ 向量车道挂了退回关键词。
 
-### 对话 `/aichat`（8 条，已接入）
+### 对话 `/aichat`（9 条，已接入）
 
 | 方法 | 路径 | 说明 | data |
 | --- | --- | --- | --- |
@@ -464,6 +465,7 @@ png/webp 保无损（票据小字经不起二次有损压缩），jpg 重编码�
 | GET | `/conversations/{conversation_id}/messages` | 历史消息，按 seq 升序 + `before_seq` 游标翻页 | 会话 + 消息页 |
 | POST | `/conversations/{conversation_id}/chat` | 一轮问答：默认 SSE 逐字流；`stream=false` 一次性 JSON | 流 / 回答体 |
 | POST | `/conversations/{conversation_id}/stop` | 停止生成，**保留已生成的半截答案**并正常收尾 | 停止结果 |
+| POST | `/conversations/{conversation_id}/export` | 把一条助手回答导出成 **md / docx / pdf**（文件流，落 `var/exports/{user_id}/{会话}`） | 文件流；缺转换工具 501 |
 | GET | `/agents` | 可选 agent 目录 + 当前配置下能不能用（M8 前是配置常量） | agent 列表 |
 
 问答这条链路的四个要点：

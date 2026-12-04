@@ -144,6 +144,8 @@ export interface SourceItem {
   title: string
   score: number
   lane?: 'keyword' | 'vector' | 'both' | ''
+  /** content=正文命中；document_name=靠文件名/标题点名进来的；document_read=整篇通读那一条 */
+  matched_by?: 'content' | 'document_name' | 'document_read'
   snippet: string
 }
 
@@ -165,6 +167,8 @@ export interface RetrievalInfo {
   chars?: number
   fallback?: string
   document_read?: DocumentReadInfo | null
+  /** 这轮按标题/文件名点名命中的文档（用户照着文件名问的时候才有） */
+  named_documents?: string[]
   query_used?: string
 }
 
@@ -201,6 +205,8 @@ export interface ChatHistoryOut {
 }
 
 export interface ChatAnswerOut {
+  answer_mode?: AnswerModeResolved
+  answer_mode_source?: 'request' | 'auto' | 'default'
   session_id: string
   answer: string
   sources: SourceItem[]
@@ -237,8 +243,24 @@ export interface SearchOut {
 }
 
 /** SSE meta 帧载荷（对应 app/rag/answer.py 里 TurnPlan.meta() 那份 dict） */
+/** 回答打法：auto=交给后端按问句判断（三种见 app/rag/prompts.py） */
+export type AnswerMode = 'auto' | 'kb' | 'analyze' | 'summary'
+export type AnswerModeResolved = 'kb' | 'analyze' | 'summary'
+export type ExportFormat = 'md' | 'docx' | 'pdf'
+
+export const ANSWER_MODE_OPTIONS: { label: string; value: AnswerMode; hint: string }[] = [
+  { label: '自动', value: 'auto', hint: '句子里有「总结/汇总」就走总结，有「分析/对比/为什么」就走分析' },
+  { label: '只读知识库', value: 'kb', hint: '只答资料里有的，缺口明说，不延伸不建议' },
+  { label: '分析思考', value: 'analyze', hint: '依据带角标、推理单列，缺的信息告诉该去哪个接口/文档取' },
+  { label: '总结成文', value: 'summary', hint: '产出一份可直接导出的总结（多读几块、倾向整篇通读）' },
+]
+
 export interface StreamMeta {
   session_id?: string
+  answer_mode?: AnswerModeResolved
+  answer_mode_label?: string
+  answer_mode_source?: 'request' | 'auto' | 'default'
+  answer_mode_marker?: string
   kb_id?: string | null
   model?: string
   retrieval?: RetrievalInfo

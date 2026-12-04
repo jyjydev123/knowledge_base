@@ -63,6 +63,53 @@ async def _targets(kb_id: str | None, document_id: str | None, all_docs: bool, l
         return [str(row[0]) for row in result.all()]
 
 
+async def _print_coverage() -> None:
+    """切块有多少、向量有多少 —— 空向量库是"新文件问不到"最常见的真实原因
+
+    只看 collection 里的条数，不去逐篇比对：逐篇要 JOIN metadata->>document_id，
+    在几十万向量的库上不值。两个数字打脸的时候（chunks>0 而向量=0）就够了。
+    """
+    from sqlalchemy import text
+
+    from app.db.psql_config import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as db:
+        chunks = int(
+            (
+                await db.execute(
+                    text(
+                        "select count(*) from chunks c join documents d on d.id = c.document_id"
+                        " where d.deleted_at is null and d.status = 'indexed'"
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        try:
+            vectors = int(
+                (
+                    await db.execute(
+                        text(
+                            "select count(*) from langchain_pg_embedding e"
+                            " join langchain_pg_collection col on col.uuid = e.collection_id"
+                            " where col.name = :name"
+                        ),
+                        {"name": settings.DOCUMENT_VECTOR_COLLECTION},
+                    )
+                ).scalar_one()
+                or 0
+            )
+        except Exception as exc:  # noqa: BLE001 —— SQLite / 没装 pgvector 的库走到这里
+            print(f"向量覆盖: 读不到（{type(exc).__name__}），只在 PostgreSQL + pgvector 下可查")
+            return
+        mark = "OK " if (chunks == 0 or vectors >= chunks) else "WARN"
+        coll = settings.DOCUMENT_VECTOR_COLLECTION
+        print(f"{mark} 向量覆盖: 切块 {chunks} 条 / 向量 {vectors} 条（collection={coll}）")
+        if chunks and vectors < chunks:
+            print("     语义车道会漏掉没向量化过的内容：跑 scripts/index_documents.py --all 补齐，"
+                  "或在 .env 开 DOCUMENT_VECTOR_INDEX_ON_UPLOAD=true 让上传时自动建")
+
+
 async def _run(args: argparse.Namespace) -> int:
     ready, why = vector_index.embedding_ready()
     print(f"向量车道: {'可用' if ready else '不可用'} —— {why}")
@@ -72,6 +119,7 @@ async def _run(args: argparse.Namespace) -> int:
               "百炼兼容模式 + text-embedding-v3 + 1024 维，单请求 10 条）", file=sys.stderr)
         return 2
     if args.check:
+        await _print_coverage()
         return 0
 
     targets = await _targets(args.kb, args.document, args.all, args.limit)

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -151,6 +152,19 @@ def build_checks() -> list[tuple[str, bool, str]]:
             ),
         ),
         (
+            '回答打法',
+            True,
+            f'自动判断={"开" if settings.ANSWER_MODE_AUTO else "关"} 默认={settings.ANSWER_MODE_DEFAULT} '
+            f'上限 top_k={settings.ANSWER_TOP_K_CEILING}',
+        ),
+        (
+            '导出车道',
+            True,
+            f'md/docx 常开；pdf 引擎={settings.EXPORT_PDF_ENGINE} '
+            + ('（找得到 soffice）' if shutil.which('soffice') or shutil.which('libreoffice') else '（没有 soffice）')
+            + f' 目录={settings.EXPORT_DIR} 保留={settings.EXPORT_RETENTION_DAYS}天',
+        ),
+        (
             '检索质量',
             True,
             f'top_k={settings.CHAT_RETRIEVAL_TOP_K} 预算={settings.CHAT_RETRIEVAL_MAX_CHARS}字 '
@@ -158,7 +172,10 @@ def build_checks() -> list[tuple[str, bool, str]]:
             f'通读={"开" if settings.CHAT_DOC_READ_ENABLED else "关"}/≤{settings.CHAT_DOC_READ_MAX_CHARS}字 '
             f'追问补全={"开" if settings.CHAT_QUERY_MERGE_HISTORY else "关"}'
             + ('  ⚠ 预算 4000 字这种老数值会把通读和长资料一起饿死，建议 ≥12000'
-               if settings.CHAT_RETRIEVAL_MAX_CHARS < 8000 else ''),
+               if settings.CHAT_RETRIEVAL_MAX_CHARS < 8000 else '')
+            + f'  上传即向量化={"开" if settings.DOCUMENT_VECTOR_INDEX_ON_UPLOAD else "关"}'
+            + ("" if settings.DOCUMENT_VECTOR_INDEX_ON_UPLOAD
+               else '（关着时 vector/hybrid 车道要靠 scripts/index_documents.py 建库，空库=新文件问不到）'),
         ),
         (
             '文本闸门',

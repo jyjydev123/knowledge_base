@@ -11,6 +11,8 @@
     GET    /conversations/{conversation_id}/messages   历史（游标翻页）
     POST   /conversations/{conversation_id}/chat       问答：SSE 流式，或 stream=false 出 JSON
     POST   /conversations/{conversation_id}/stop       停止生成
+    POST   /conversations/{conversation_id}/export     导出回答为 md/docx/pdf 文件
+    （问答还多一个入参 answer_mode：只读知识库 / 分析思考 / 总结成文，见 app/rag/prompts.py）
     GET    /agents                            可选 agent 列表（M8 前是配置常量）
 
 三条全局约定：
@@ -31,7 +33,8 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Path, Query
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from app.api.deps import DB, CurrentUser, SessionFactory
 from app.core.config import settings
@@ -48,6 +51,7 @@ from app.schemas.chat_schemas import (
     ChatAnswerOut,
     ChatAskRequest,
     ChatCreate,
+    ChatExportIn,
     ChatHistoryOut,
     ChatOut,
     ChatStopOut,
@@ -55,7 +59,7 @@ from app.schemas.chat_schemas import (
     MessageOut,
 )
 from app.schemas.common import ApiResponse, PageData, PageParams
-from app.services import kb_access
+from app.services import exporter, kb_access
 
 logger = logging.getLogger("app.api.aichat")
 
@@ -291,7 +295,8 @@ async def chat_stream(
     # 否则运维照着"检查 LLM_API_KEY"排半小时才发现是 PG 没起来。
     try:
         plan = await answer_service.build_turn(
-            conversation_id, current_user.id, payload.question, db, top_k=payload.top_k
+            conversation_id, current_user.id, payload.question, db,
+            top_k=payload.top_k, answer_mode=payload.answer_mode
         )
     except MemoryNotConfiguredError as exc:
         logger.warning("模型未配置，无法回答 session=%s: %s", conversation_id, str(exc)[:200])
@@ -307,7 +312,14 @@ async def chat_stream(
             )
         except answer_service.AnswerError as exc:
             raise BusinessError(exc.msg, status=503, data={"trace_id": exc.trace_id, "retryable": True}) from exc
-        out = ChatAnswerOut.model_validate(result)
+        # 打法也回带给非流式车道：脚本/冒烟测试要靠它断言"这轮到底按哪种方式答的"
+        out = ChatAnswerOut.model_validate(
+            {
+                **result,
+                "answer_mode": plan.answer_mode,
+                "answer_mode_source": plan.answer_mode_source,
+            }
+        )
         return JSONResponse(
             status_code=200,
             content=ApiResponse[ChatAnswerOut].ok(out, msg="回答完成").model_dump(mode="json"),
@@ -364,6 +376,86 @@ async def stop_generation(
         partial_chars=generation.emitted_chars,
     )
     return ApiResponse.ok(data, msg="已停止，保留已生成的内容")
+
+
+# ==========================================
+# 3.5 导出回答（总结打法的产出要能落成文件）
+# ==========================================
+
+
+@router.post(
+    "/conversations/{conversation_id}/export",
+    response_class=FileResponse,
+    summary="把一条回答导出成 md / docx / pdf 文件",
+    responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}},
+)
+async def export_conversation_answer(
+    payload: ChatExportIn,
+    current_user: CurrentUser,
+    db: DB,
+    conversation_id: Annotated[uuid.UUID, Path(description="会话ID")],
+):
+    """把会话里的一条助手回答导出成文件下载（三种格式任选）
+
+    为什么是 POST + 服务端出文件流，而不是"前端自己把 markdown 存成文件"：
+        1. 前端存的只有它看到的那段文字，**出处、生成时间、打法**这些元信息得服务端补；
+        2. docx/pdf 是二进制排版，浏览器端做不了（要引一堆库）；
+        3. 正文从库里按 (message_id, session_id, user_id) 三重条件取，
+           前端递过来的 id 只能选"你自己那条回答"，选不到别人的。
+
+    落地：
+        1. 文件写在 `EXPORT_DIR`（默认 var/exports/{user_id}/{session_id}/），
+           **不落 data/**：data/ 只装知识库原件，导出物是可重生成的派生物；
+           写之前顺手按 EXPORT_RETENTION_DAYS 清过期文件；
+        2. pdf 车道 = 先出 docx 再让 LibreOffice 转（本机实测中文正常），
+           没有 LibreOffice 就退回 reportlab；两个都没有 → 501 说明装哪个，
+           绝不返回一个空文件冒充成功；
+        3. 渲染 + 转换是阻塞活（soffice 冷启动几秒），丢线程池：
+           直接在事件循环里跑会把整条链路上所有人的请求一起卡住；
+        4. 正常响应是文件流（带 Content-Disposition），所以错误仍旧走统一 JSON 格式，
+           和 /documents/download 同一条约定。
+    """
+    session = await _conversation_or_404(conversation_id, current_user, db)
+    if session is None:
+        raise NotFoundError(CONVERSATION_NOT_FOUND)
+
+    if payload.message_id is not None:
+        message = await chat_crud.get_message(payload.message_id, conversation_id, current_user.id, db)
+        if message is None:
+            raise NotFoundError("这条消息不存在，或不属于这个会话")
+        if str(message.role).lower() != "assistant":
+            raise BusinessError("只能导出助手回答，用户消息请直接用原文", status=400)
+    else:
+        message = await chat_crud.last_assistant_message(conversation_id, current_user.id, db)
+        if message is None:
+            raise NotFoundError("这个会话还没有助手回答，没有可导出的内容")
+
+    title = payload.title or session.title or "知识库回答"
+    created_at = message.created_at.strftime("%Y-%m-%d %H:%M") if message.created_at else ""
+    try:
+        result = await run_in_threadpool(
+            exporter.export_answer,
+            message.content,
+            fmt=payload.format,
+            title=title,
+            user_id=current_user.id,
+            session_id=conversation_id,
+            sources=list(message.sources or []),
+            answer_mode=payload.answer_mode or "",
+            created_at=created_at,
+        )
+    except exporter.ExportError as exc:
+        # 501：不是用户做错了什么，是这台机器缺转换工具/正文字数超限，处置办法写在 msg 里
+        logger.warning("导出失败 user=%s session=%s format=%s: %s", current_user.id, conversation_id,
+                       payload.format, str(exc)[:200])
+        raise BusinessError(str(exc), status=501) from exc
+
+    return FileResponse(
+        path=result.path,
+        media_type=exporter.MEDIA_TYPES[result.format],
+        filename=result.filename,
+        headers={"X-Export-Engine": result.engine, "X-Export-Bytes": str(result.bytes)},
+    )
 
 
 # ==========================================

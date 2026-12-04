@@ -73,6 +73,18 @@ async def _seed(db, contents=(TRAVEL, PURCHASE), docname="a.md"):
     return SimpleNamespace(user=user, kb=kb, document=document, chunks=chunks)
 
 
+
+def _bare_settings(**overrides) -> Settings:
+    """构造一份**不读本机 .env** 的 Settings
+
+    `_env_file` 是 pydantic-settings 运行时的私有入参（不在模型字段里），但 pydantic 的
+    类型插件只按字段生成 __init__ 签名，于是 basedpyright 判「没有这个参数」。
+    收进这一个函数里：忽略只写一次，而且用例仍然真跑构造 —— 维度白名单、batch 上限
+    这些校验器只有真对象才测得到，换成假对象就白写了。
+    """
+    options = {"_env_file": None, **overrides}
+    return Settings(**options)  # pyright: ignore[reportCallIssue]
+
 # --------------------------------------------------------------------------
 # 配置：不可逆项必须在启动时就拦住
 # --------------------------------------------------------------------------
@@ -80,7 +92,7 @@ async def _seed(db, contents=(TRAVEL, PURCHASE), docname="a.md"):
 
 def test_embedding_默认值是百炼v3():
     """默认值就是文档：填一个 key 就能跑，不需要用户去猜端点"""
-    conf = Settings(_env_file=None)
+    conf = _bare_settings()
     assert conf.EMBEDDING_MODEL == "text-embedding-v3"
     assert conf.EMBEDDING_DIMS == 1024
     assert "dashscope" in conf.EMBEDDING_BASE_URL and conf.EMBEDDING_BASE_URL.endswith("/v1")
@@ -91,30 +103,30 @@ def test_embedding_默认值是百炼v3():
 def test_embedding_非法维度直接不让进程起来():
     """维度写错 = 往库里写不可逆的脏数据，报错要发生在启动时而不是第一次插入"""
     with pytest.raises(ValidationError) as exc:
-        Settings(_env_file=None, EMBEDDING_DIMS=1536)
+        _bare_settings(EMBEDDING_DIMS=1536)
     assert "text-embedding-v3" in str(exc.value) and "1024" in str(exc.value)
 
     for legal in (64, 512, 768, 1024):
-        assert Settings(_env_file=None, EMBEDDING_DIMS=legal).EMBEDDING_DIMS == legal
+        assert _bare_settings(EMBEDDING_DIMS=legal).EMBEDDING_DIMS == legal
 
 
 def test_embedding_批量超限直接报错():
     with pytest.raises(ValidationError) as exc:
-        Settings(_env_file=None, EMBEDDING_BATCH_SIZE=64)
+        _bare_settings(EMBEDDING_BATCH_SIZE=64)
     assert "EMBEDDING_BATCH_SIZE" in str(exc.value)
-    assert Settings(_env_file=None, EMBEDDING_BATCH_SIZE=1).EMBEDDING_BATCH_SIZE == 1
+    assert _bare_settings(EMBEDDING_BATCH_SIZE=1).EMBEDDING_BATCH_SIZE == 1
 
 
 def test_embedding_非百炼模型不套百炼的维度表():
     """换成 OpenAI 本体时不该被 v3 的维度白名单拦住（也别拦住 batch）"""
-    conf = Settings(_env_file=None, EMBEDDING_MODEL="text-embedding-3-small", EMBEDDING_DIMS=1536,
+    conf = _bare_settings(EMBEDDING_MODEL="text-embedding-3-small", EMBEDDING_DIMS=1536,
                     EMBEDDING_BASE_URL="https://api.openai.com/v1", EMBEDDING_BATCH_SIZE=512)
     assert conf.embedding_is_dashscope is False
 
 
 def test_embedding_空字符串回退默认值():
     """'.env 里写了 EMBEDDING_MODEL ='这种半拉子配置很常见，不能因此把端点打到 OpenAI 本体"""
-    conf = Settings(_env_file=None, EMBEDDING_MODEL="", EMBEDDING_BASE_URL="")
+    conf = _bare_settings(EMBEDDING_MODEL="", EMBEDDING_BASE_URL="")
     assert conf.EMBEDDING_MODEL == "text-embedding-v3"
     assert conf.EMBEDDING_BASE_URL.endswith("/compatible-mode/v1")
 
@@ -534,7 +546,7 @@ def test_as_dict_把车道信息都带出去(run, monkeypatch):
     info = found.as_dict()
     assert set(info) == {
         "mode", "lane", "terms", "candidates", "hits", "chars", "fallback",
-        "document_read", "query_used",
+        "document_read", "named_documents", "query_used",
     }
     # 通读车道与检索串都要能从 meta 里看见：排查"为什么召回脱靶"时这两个字段是第一个要看的东西
     assert info["document_read"] is None

@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import ChatMessage, ChatRole, ChatSession
+from app.db.rows import affected_rows
 from app.services.text_metrics import estimate_tokens
 
 
@@ -95,7 +96,11 @@ async def list_sessions(
     return list(result.scalars().all()), total
 
 
-async def rename_session(session: ChatSession, title: str, db: AsyncSession) -> ChatSession:
+# 返回类型必须写 Optional：_attach 拿不到行（会话刚被删、或不属于这个人）时**真的返回 None**。
+# 声明成 ChatSession 的话，检查器就相信这里永远有对象 —— 调用点那些
+# `if updated is None → 404` 会被判成死代码，而真正会出事的 `session.id` 反而没人查。
+# 本轮 basedpyright 报的 27 条 reportOptionalMemberAccess 有一多半是这个形状。
+async def rename_session(session: ChatSession, title: str, db: AsyncSession) -> ChatSession | None:
     attached = await _attach(session, db)
     if attached is None:
         return None
@@ -108,7 +113,7 @@ async def rename_session(session: ChatSession, title: str, db: AsyncSession) -> 
 
 async def save_summary(
     session: ChatSession, summary: str, db: AsyncSession, upto_seq: int | None = None
-) -> ChatSession:
+) -> ChatSession | None:
     """存"早期对话压缩后的摘要" + 水位线
 
     upto_seq = 这条摘要已经覆盖到第几号消息；留空表示只改文本、不动水位线。
@@ -239,6 +244,50 @@ async def list_messages(
     return list(reversed(result.scalars().all()))
 
 
+async def get_message(message_id, session_id, user_id, db: AsyncSession) -> ChatMessage | None:
+    """按 id 取一条消息，**必须同时命中会话和这个人**
+
+    导出/引用跳转这类接口会拿到前端传来的 message_id，不带 session_id/user_id 过滤
+    就等于"知道别人的消息 id 就能下载别人的回答"。
+    """
+    pk = _to_uuid(message_id)
+    session_pk = _to_uuid(session_id)
+    owner = _to_uuid(user_id)
+    if pk is None or session_pk is None or owner is None:
+        return None
+    result = await db.execute(
+        select(ChatMessage).where(
+            ChatMessage.id == pk,
+            ChatMessage.session_id == session_pk,
+            ChatMessage.user_id == owner,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def last_assistant_message(session_id, user_id, db: AsyncSession) -> ChatMessage | None:
+    """这个会话里最后一条**助手**消息（不指定 message_id 时导出它）
+
+    过滤 assistant 是必须的：用户刚发完问题还没答完（或回答失败）时，最后一条是
+    他自己那句话，导出去就是一份"我的问题"文档。
+    """
+    session_pk = _to_uuid(session_id)
+    owner = _to_uuid(user_id)
+    if session_pk is None or owner is None:
+        return None
+    result = await db.execute(
+        select(ChatMessage)
+        .where(
+            ChatMessage.session_id == session_pk,
+            ChatMessage.user_id == owner,
+            ChatMessage.role == ChatRole.ASSISTANT,
+        )
+        .order_by(ChatMessage.seq.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
 async def recent_messages(session_id, user_id, db: AsyncSession, limit: int = 12) -> list[ChatMessage]:
     """短期窗口取数：最近 limit 条，按时间正序返回"""
     rows = await list_messages(session_id, user_id, db, limit=limit)
@@ -267,7 +316,7 @@ async def delete_sessions_of_kb(kb_id, db: AsyncSession) -> int:
         return 0
     result = await db.execute(update(ChatSession).where(ChatSession.kb_id == pk).values(kb_id=None))
     await db.commit()
-    return int(result.rowcount or 0)
+    return affected_rows(result)
 
 
 async def delete_all_sessions(user_id, db: AsyncSession) -> int:
@@ -277,7 +326,7 @@ async def delete_all_sessions(user_id, db: AsyncSession) -> int:
         return 0
     result = await db.execute(delete(ChatSession).where(ChatSession.user_id == uid))
     await db.commit()
-    return int(result.rowcount or 0)
+    return affected_rows(result)
 
 
 __all__ = [

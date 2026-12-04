@@ -16,6 +16,14 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Chunk, Document
+from app.db.rows import affected_rows
+
+# 这些词是**文件扩展名**，不是文档的名字。拿来匹配 filename 的话，
+# 「test.md 讲了什么」会同时命中库里每一篇 .md，「只点名了一篇」这条最强判据直接失效。
+EXTENSION_WORDS = {
+    "md", "txt", "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "csv",
+    "json", "xml", "html", "htm", "png", "jpg", "jpeg", "gif", "bmp", "webp", "zip", "log",
+}
 
 
 def _to_uuid(raw):
@@ -66,7 +74,7 @@ async def delete_document_chunks(document_id, db: AsyncSession) -> int:
         return 0
     result = await db.execute(delete(Chunk).where(Chunk.document_id == pk))
     await db.commit()
-    return int(result.rowcount or 0)
+    return affected_rows(result)
 
 
 async def purge_document_chunks(document: Document, db: AsyncSession) -> int:
@@ -83,7 +91,7 @@ async def purge_document_chunks(document: Document, db: AsyncSession) -> int:
     document.token_count = 0
     await db.commit()
     await db.refresh(document)
-    return int(result.rowcount or 0)
+    return affected_rows(result)
 
 
 async def count_document_chunks(document_id, db: AsyncSession) -> int:
@@ -284,8 +292,133 @@ async def list_chunks_by_ids(chunk_ids, kb_ids, db: AsyncSession) -> list[dict]:
     return hits
 
 
+async def find_documents_by_terms(
+    kb_ids, terms, db: AsyncSession, *, limit: int = 5, min_term_len: int = 2
+) -> list[dict]:
+    """按「标题/文件名」找出用户嘴里点名的那篇文档 -> [{document_id,title,filename,matched_term}]
+
+    为什么必须有这一步（2026-11-30 真库实测）：`search_chunks` 只 ILIKE **正文**，
+    可用户提问经常是照着文件名问的 —— 「我的 test 那个文件里面写什么了」，
+    而 test.md 的正文是「喵喵喵」，一个检索词都不含。于是这篇文档压根进不了候选集，
+    系统回「资料库里没有 test 这个文件」，可列表页明明显示它 status=indexed。
+    按名字要东西是最基本的用法，不是锦上添花。
+
+    规矩与 search_chunks 完全一致：kb_ids 为空 → 空、软删的文档不给、LIKE 通配符转义。
+    排序按「命中的词有多长」：命中 `C++ Primer` 的比命中 `方案` 的可信得多。
+    """
+    pks = [pk for pk in (_to_uuid(item) for item in (kb_ids or [])) if pk is not None]
+    words: list[str] = []
+    for term in terms or []:
+        token = str(term).strip().lower()
+        if len(token) < int(min_term_len) or token in EXTENSION_WORDS or token in words:
+            continue
+        words.append(token)
+    if not pks or not words:
+        return []
+
+    conditions = []
+    for word in words[:12]:      # 与 search_chunks 同一个词数上限，别让 SQL 无限膨胀
+        escaped = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        conditions.append(Document.title.ilike(pattern, escape="\\"))
+        conditions.append(Document.filename.ilike(pattern, escape="\\"))
+
+    result = await db.execute(
+        select(Document.id, Document.title, Document.filename)
+        .where(Document.kb_id.in_(pks), Document.deleted_at.is_(None), or_(*conditions))
+        .limit(max(1, int(limit)) * 4)    # 多取几条再自己按命中词长排：SQL 里排不动这个口径
+    )
+    scored: list[tuple[int, int, dict]] = []
+    for position, row in enumerate(result.all()):
+        title = str(row[1] or "")
+        filename = str(row[2] or "")
+        hay = f"{title} {filename}".lower()
+        matched = max((word for word in words if word in hay), key=len, default="")
+        if len(matched) < int(min_term_len):
+            continue      # 只撞上了极短的噪声词，不算"点名"
+        scored.append((
+            len(matched),
+            -position,
+            {"document_id": row[0], "title": title, "filename": filename, "matched_term": matched},
+        ))
+    scored.sort(key=lambda item: (-item[0], -item[1]))
+    if not scored:
+        return []
+    # 只留**最强**那一档：命中 "C++ Primer" 的算点名，顺带蹭上 "方案" 的不算。
+    # 这一步决定"点名了一篇"能不能成为强判据 —— 留着弱命中就会变成"点名了五篇"，
+    # 于是退回占比判据，用户明明说了文件名却还是读到旁边那本书。
+    best = scored[0][0]
+    return [item for length, _order, item in scored if length == best][: max(1, int(limit))]
+
+
+async def list_chunks_by_document_ids(
+    document_ids, kb_ids, db: AsyncSession, *, per_document: int = 3
+) -> list[dict]:
+    """取这几篇文档的块（每篇只取前 N 块），形状与 search_chunks 完全一致 + name_matched 标记
+
+    为什么循环查而不是一条 `IN` 加窗口函数：要的是**每篇各取前 N 块**，
+    一条 SQL 得写 `ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY seq)`，
+    PG/SQLite 两边都能跑但难读得多；点名的文档最多 5 篇，5 次带索引的 LIMIT 查询
+    反而更便宜（`uq_chunk_document_seq` 正好是 (document_id, seq)）。
+
+    每篇只要前几块：这一步是「用户点名了这篇，先把它端上来」，
+    整篇读完是 retrieval 那条通读车道的事，别在这里把 130 万字的书倒进内存。
+    """
+    scope = [kb for kb in (_to_uuid(item) for item in (kb_ids or [])) if kb is not None]
+    docs = [pk for pk in (_to_uuid(item) for item in (document_ids or [])) if pk is not None]
+    if not scope or not docs:
+        return []
+    cap = max(1, int(per_document))
+
+    hits: list[dict] = []
+    for pk in docs:
+        result = await db.execute(
+            select(
+                Chunk.id,
+                Chunk.kb_id,
+                Chunk.document_id,
+                Chunk.owner_id,
+                Chunk.seq,
+                Chunk.content,
+                Chunk.page,
+                Chunk.heading,
+                Chunk.token_count,
+                Document.title,
+                Document.filename,
+            )
+            .join(Document, Document.id == Chunk.document_id)
+            .where(
+                Chunk.document_id == pk,
+                Chunk.kb_id.in_(scope),          # 范围仍然是"这个用户读得到的库"，不是文档主人是谁
+                Document.deleted_at.is_(None),
+            )
+            .order_by(Chunk.seq)
+            .limit(cap)
+        )
+        for row in result.all():
+            hits.append(
+                {
+                    "chunk_id": row[0],
+                    "kb_id": row[1],
+                    "document_id": row[2],
+                    "owner_id": row[3],
+                    "seq": int(row[4] or 0),
+                    "content": row[5] or "",
+                    "page": row[6],
+                    "heading": row[7],
+                    "token_count": int(row[8] or 0),
+                    "document_title": row[9] or "",
+                    "document_filename": row[10] or "",
+                    "name_matched": True,
+                }
+            )
+    return hits
+
+
 __all__ = [
     "count_document_chunks",
+    "find_documents_by_terms",
+    "list_chunks_by_document_ids",
     "list_chunks_by_ids",
     "search_chunks",
     "delete_document_chunks",

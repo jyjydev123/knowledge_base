@@ -26,6 +26,9 @@ os.environ.setdefault("DOCUMENT_INDEX_ON_UPLOAD", "False")
 os.environ.setdefault("DATA_DIR", "data/test-run")
 # 同理：local 记忆车道的 JSONL 以前直接写进 var/memory/local/，跑完留一地 uuid 文件
 os.environ.setdefault("MEMORY_DIR", "var/test-memory")
+# 同理：回答导出（md/docx/pdf）会往 var/exports 写真文件，测试跑完必须连根清掉，
+# 否则 var/exports 会变成第二个「莫名多出一堆 uuid 目录」的地方。
+os.environ.setdefault("EXPORT_DIR", "var/test-exports")
 # 长期记忆的业务默认已经是 pgvector（唯一生产车道），但测试连的是临时 SQLite：
 # 走 pgvector 只会在第一次读写时撞一次"连不上"然后降级成不记，断言全是空，
 # 那等于把 68 条记忆用例变成"什么也没测"。所以测试车道显式钉在离线 self-test 后端 local。
@@ -76,7 +79,7 @@ def _make_session_maker(engine):
 
 @pytest.fixture(scope="session", autouse=True)
 def _cleanup_scratch_dirs():
-    """会话结束把测试自己造的 data/test-run 与 var/test-memory 连根删掉
+    """会话结束把测试自己造的 data/test-run、var/test-memory、var/test-exports 连根删掉
 
     护栏：只认这两个**固定名字**。DATA_DIR/MEMORY_DIR 被外部改成别的路径时（setdefault 让外部赢）
     这里直接跳过 —— 宁可留几个临时目录，也不能拿 rmtree 去赌用户的原件。
@@ -86,7 +89,11 @@ def _cleanup_scratch_dirs():
 
     from app.core.config import settings
 
-    for raw, marker in ((settings.DATA_DIR, "test-run"), (settings.MEMORY_DIR, "test-memory")):
+    for raw, marker in (
+        (settings.DATA_DIR, "test-run"),
+        (settings.MEMORY_DIR, "test-memory"),
+        (settings.EXPORT_DIR, "test-exports"),
+    ):
         root = Path(str(raw or ""))
         if root.name != marker:
             continue

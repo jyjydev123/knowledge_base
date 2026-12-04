@@ -19,6 +19,7 @@ import type {
   ChatOut,
   ChatStopOut,
   DocumentDeleteOut,
+  ExportFormat,
   DocumentDetail,
   DocumentResponse,
   DocumentStatusOut,
@@ -150,6 +151,14 @@ export const chatApi = {
     http.post<ChatAnswerOut>(`/aichat/conversations/${id}/chat`, { question, stream: false }),
 
   stop: (id: string) => http.post<ChatStopOut>(`/aichat/conversations/${id}/stop`),
+
+  /** 把一条回答导出成 md/docx/pdf：服务端出文件流（正文从库里取，出处/时间由服务端补）。 */
+  export: (id: string, format: ExportFormat, messageId?: string, title?: string) =>
+    http.download(
+      `/aichat/conversations/${id}/export`,
+      `知识库回答.${format}`,
+      { method: 'POST', body: { format, message_id: messageId, title } },
+    ),
 
   agents: () => http.get<AgentOut[]>('/aichat/agents'),
 }

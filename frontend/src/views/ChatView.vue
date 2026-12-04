@@ -14,6 +14,7 @@
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import {
   NButton,
+  NDropdown,
   NDrawer,
   NDrawerContent,
   NEmpty,
@@ -32,10 +33,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { chatApi, kbApi } from '@/api/endpoints'
 import { ApiError } from '@/api/client'
 import { askStream, describeRetrieval } from '@/api/sse'
-import type { ChatOut, RetrievalInfo, SourceItem } from '@/api/types'
+import { ANSWER_MODE_OPTIONS } from '@/api/types'
+import type { AnswerMode, ChatOut, ExportFormat, RetrievalInfo, SourceItem } from '@/api/types'
 import MarkdownBlock from '@/components/MarkdownBlock.vue'
 import SourceList from '@/components/SourceList.vue'
 import { formatTime } from '@/utils/format'
+import { getAnswerMode, setAnswerMode } from '@/utils/storage'
 
 interface UiMessage {
   key: string
@@ -45,6 +48,22 @@ interface UiMessage {
   retrieval?: RetrievalInfo
   error?: string
   pending?: boolean
+  /** 这轮实际用的打法（后端 meta 帧给的，用户选的可能是 auto） */
+  answerMode?: string
+  answerModeNote?: string
+}
+
+const EXPORT_OPTIONS = [
+  { label: '导出 Markdown', key: 'md' },
+  { label: '导出 Word（docx）', key: 'docx' },
+  { label: '导出 PDF', key: 'pdf' },
+]
+
+/** 历史消息的 key 是后端 uuid；本轮乐观插入的是 a-<时间戳>，那种导出走"最后一条助手回答" */
+function messageIdOf(row: UiMessage): string | undefined {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.key)
+    ? row.key
+    : undefined
 }
 
 const route = useRoute()
@@ -62,6 +81,9 @@ const input = ref('')
 const streaming = ref(false)
 const drawer = ref(false)
 const newKbId = ref<string | null>(null)
+// 打法是"偏好"而不是"这一句的选择"：用户选了一次就希望后面都按它来，所以持久化
+const answerMode = ref<AnswerMode>((getAnswerMode() as AnswerMode) || 'auto')
+const exporting = ref('')
 const scroller = ref<HTMLElement | null>(null)
 const inputBox = ref<HTMLElement | null>(null)
 let controller: AbortController | null = null
@@ -194,9 +216,15 @@ async function send(): Promise<void> {
     conversationId: id,
     question,
     signal: controller.signal,
+    answerMode: answerMode.value,
     handlers: {
       onMeta: (meta) => {
         holder.retrieval = meta.retrieval
+        holder.answerMode = meta.answer_mode_label ?? meta.answer_mode
+        holder.answerModeNote =
+          meta.answer_mode_source === 'auto' && meta.answer_mode_marker
+            ? `按问句里的「${meta.answer_mode_marker}」自动选的打法，可点上面的选择器改`
+            : ''
       },
       onToken: (text) => {
         holder.content += text
@@ -234,6 +262,32 @@ async function send(): Promise<void> {
       await conversations.refetch()
       void queryClient.invalidateQueries({ queryKey: ['messages'] })
     })
+}
+
+function onModeChange(value: AnswerMode | string | null): void {
+  answerMode.value = (value as AnswerMode) || 'auto'
+  setAnswerMode(answerMode.value)
+}
+
+const modeOptions = computed(() =>
+  ANSWER_MODE_OPTIONS.map((item) => ({ label: item.label, value: item.value })),
+)
+
+const modeHint = computed(
+  () => ANSWER_MODE_OPTIONS.find((item) => item.value === answerMode.value)?.hint ?? '',
+)
+
+async function exportRow(row: UiMessage, format: string): Promise<void> {
+  if (!activeId.value || !row.content.trim()) return
+  exporting.value = row.key
+  try {
+    await chatApi.export(activeId.value, format as ExportFormat, messageIdOf(row), activeTitle.value)
+    message.success(`已导出 ${format.toUpperCase()}`)
+  } catch (error) {
+    message.error(error instanceof ApiError ? error.message : '导出失败')
+  } finally {
+    exporting.value = ''
+  }
 }
 
 async function stop(): Promise<void> {
@@ -283,12 +337,23 @@ onBeforeUnmount(() => {
           <div class="msg__who">
             <span>{{ row.role === 'user' ? '我' : '助手' }}</span>
             <span v-if="row.retrieval" class="kb-muted">{{ describeRetrieval(row.retrieval) }}</span>
+            <span v-if="row.answerMode" class="kb-muted">· {{ row.answerMode }}</span>
           </div>
           <div class="msg__bubble">
             <MarkdownBlock :content="row.content" />
             <span v-if="row.pending" class="cursor">▍</span>
           </div>
           <SourceList v-if="row.sources.length" :sources="row.sources" />
+          <div v-if="row.answerModeNote" class="kb-muted mode-hint">{{ row.answerModeNote }}</div>
+          <div v-if="row.role === 'assistant' && row.content.trim() && !row.pending" class="msg__tools">
+            <NDropdown
+              trigger="click"
+              :options="EXPORT_OPTIONS"
+              @select="(key: string) => exportRow(row, key)"
+            >
+              <NButton size="tiny" text :loading="exporting === row.key">导出 ▾</NButton>
+            </NDropdown>
+          </div>
           <div v-if="row.error" class="msg__error">{{ row.error }}</div>
         </div>
       </NSpin>
@@ -297,6 +362,17 @@ onBeforeUnmount(() => {
     <div ref="inputBox" class="chat__input">
       <div v-if="!activeId" class="chat__kb">
         <NSelect v-model:value="newKbId" :options="kbOptions" size="tiny" placeholder="限定知识库（可选）" />
+      </div>
+      <div class="chat__mode">
+        <span class="kb-muted">回答打法</span>
+        <NSelect
+          :value="answerMode"
+          :options="modeOptions"
+          size="tiny"
+          style="width: 132px"
+          @update:value="onModeChange"
+        />
+        <span class="kb-muted mode-hint">{{ modeHint }}</span>
       </div>
       <div class="chat__row">
         <NInput
@@ -340,6 +416,26 @@ onBeforeUnmount(() => {
 <style scoped>
 /* --kb-viewport-height / --kb-keyboard-offset 由 onViewportResize 写入，
    没有这两个变量时（桌面浏览器）就退回 100vh */
+.chat__mode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.mode-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  flex: 1;
+  min-width: 0;
+}
+
+.msg__tools {
+  margin-top: 4px;
+  text-align: right;
+}
+
 .chat {
   display: flex;
   flex-direction: column;

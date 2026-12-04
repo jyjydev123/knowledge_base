@@ -198,8 +198,13 @@ export const http = {
 
   /** 带鉴权头地取一个二进制资源，返回可直接给 <a download> 的 objectURL。
    *  用完必须 revokeObjectURL，不然手机上内存只涨不降 */
-  async download(path: string, filename: string): Promise<string> {
-    const envelope = await request<Blob>(path, { parse: 'blob' })
+  async download(
+    path: string,
+    filename: string,
+    init?: { method?: 'GET' | 'POST'; body?: unknown },
+  ): Promise<string> {
+    // 导出回答是 POST（正文要从库里按条件取，不能拼在 URL 上），所以这里允许带 JSON 体
+    const envelope = await request<Blob>(path, { parse: 'blob', ...init })
     const url = URL.createObjectURL(envelope.data)
     const anchor = document.createElement('a')
     anchor.href = url

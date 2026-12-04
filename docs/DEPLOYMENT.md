@@ -17,6 +17,7 @@
 | Embedding | 百炼 `text-embedding-v3` / 1024 维 / 单请求 ≤10 条 | ✅ | 兼容模式 `https://dashscope.aliyuncs.com/compatible-mode/v1` |
 | Vision | 百炼 `qwen3-vl-plus`（模型名**按账号开通情况**，先查 `/models`） | 可选 | 图片描述车道；没 key 就退回"只存档不解析" |
 | Pillow | 10+ | 可选 | 送视觉模型前缩放；没装则超限图片明确报错 |
+| LibreOffice（`soffice`） | 任意近期版 | 可选 | **导出 PDF 车道**：docx → `soffice --headless --convert-to pdf`。没有它导出接口对 pdf 返回 501（md/docx 不受影响）；中文字体要有 CJK 字模，否则 PDF 是豆腐块 |
 | PyMuPDF | 1.24+ | 可选 | 只有 `SCANNED_PDF_VISION=True` 才需要 |
 
 ## 2. 端口与目录

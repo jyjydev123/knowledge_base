@@ -230,7 +230,7 @@ def test_注册出来的路径没有双前缀():
 
 
 def test_aichat对话路由已接入且前缀正确():
-    """接线完成（M5）：8 条都在 /api/v1/aichat 下面，一条不多一条不少
+    """接线完成（M5）：/api/v1/aichat 下面一条不多一条不少（导出回答是第 9 个操作）
 
     这条测试是双前缀事故的延续：include 时忘了传 prefix 会全 404，
     prefix 写在 router 里又会叠成 /api/v1/api/v1/aichat，两种都要在这里挡住。
@@ -244,10 +244,11 @@ def test_aichat对话路由已接入且前缀正确():
         "/api/v1/aichat/conversations/{conversation_id}/messages",
         "/api/v1/aichat/conversations/{conversation_id}/chat",
         "/api/v1/aichat/conversations/{conversation_id}/stop",
+        "/api/v1/aichat/conversations/{conversation_id}/export",
         "/api/v1/aichat/agents",
     }
     chat_paths = {path for path in paths if "/aichat" in path}
     assert chat_paths == expected
-    # 6 个路径 8 个操作（conversations 有 POST/GET，conversation_id 有 PUT/DELETE）
+    # 7 个路径 9 个操作（conversations 有 POST/GET，conversation_id 有 PUT/DELETE，外加导出）
     operations = sum(len(app.openapi()["paths"][path]) for path in expected)
-    assert operations == 8, operations
+    assert operations == 9, operations
