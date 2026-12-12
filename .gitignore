@@ -232,3 +232,5 @@ __marimo__/
 *.log
 # 修正原有拼写错误的规则
 node_modules/
+
+.zed/

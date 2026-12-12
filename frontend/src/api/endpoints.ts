@@ -27,6 +27,9 @@ import type {
   KbOut,
   KbShareOut,
   PageData,
+  QqBindCode,
+  QqStatus,
+  QqUnbindResult,
   SearchOut,
   TokenResponse,
   UserResponse,
@@ -161,6 +164,32 @@ export const chatApi = {
     ),
 
   agents: () => http.get<AgentOut[]>('/aichat/agents'),
+}
+
+/**
+ * QQ 机器人车道：拿绑定码 / 看状态 / 解绑。
+ *
+ * 没有"收消息"的接口：入站走 WebSocket 长连接（app/integrations/qq/gateway.py），
+ * 本项目没有公网 HTTPS，webhook 回调模式的前提不成立。
+ * 这里几条都是"人怎么接进来 / 车道怎么开关"。
+ */
+export const qqApi = {
+  /** 码只在这次返回里出现，过期只能重新签发（库里是 bcrypt，查不回来） */
+  bindCode: () => http.post<QqBindCode>('/qqchat/bind-code'),
+
+  status: () => http.get<QqStatus>('/qqchat/status'),
+
+  /** 用 binding_id 而不是 openid：前端手里只有掩码串，全串本来就不该出后端 */
+  unbind: (bindingId: string) =>
+    http.raw<QqUnbindResult>(`/qqchat/bindings/${bindingId}`, { method: 'DELETE' }),
+
+  /**
+   * 起 / 停长连接（后端要求管理员）。走 raw 是因为**原因写在 msg 里**：
+   * 启动失败时后端把"卡在哪"放进 msg（400），只取 data 就只剩一个红色感叹号。
+   * 两条都只影响当前进程，重启后回到 QQ_BOT_START_ON_BOOT。
+   */
+  gatewayStart: () => http.raw<Record<string, unknown>>('/qqchat/gateway/start', { method: 'POST' }),
+  gatewayStop: () => http.raw<Record<string, unknown>>('/qqchat/gateway/stop', { method: 'POST' }),
 }
 
 export const searchApi = {

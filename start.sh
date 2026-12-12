@@ -96,7 +96,19 @@ warn_proxy_port() {
 uvicorn_args() {
   UVICORN_ARGS=(app.main:app --host "$API_HOST" --port "$API_PORT")
   if [[ "${NO_RELOAD:-0}" != "1" ]]; then
-    UVICORN_ARGS+=(--reload)
+    # --reload 默认只 watch *.py：改了 .env 不重启，而 pydantic-settings 只在导入时读一次
+    # .env —— 于是"明明填了 QQ_BOT_ADMIN_IDS，服务里 allowed_openids 还是 0"，
+    # 排查的人会去怀疑解析、怀疑 alias，其实只是进程里还是旧配置（2026-12-12 就栽过）。
+    UVICORN_ARGS+=(--reload --reload-include .env)
+    # 但 --reload-include 有个坑：**只有装了 watchfiles 才生效**。
+    # 没装时 uvicorn 落到 StatReload，它只 rglob("*.py")，
+    # 而且只打一行 "--reload-include ... have no effect unless watchfiles is installed."
+    # 就照常启动 —— 那行字混在启动日志里没人看，于是上面那行参数等于没写。
+    # 与其让人重新踩一遍，不如在启动前直接说明白（不要悄悄降级成"看起来配了其实没配"）。
+    if ! "$PY" -c 'import watchfiles' >/dev/null 2>&1; then
+      echo "! 没装 watchfiles：改 .env 不会触发热重载（uvicorn 会静默忽略 --reload-include）。" >&2
+      echo "  改过 .env 请手动重启后端，或先装依赖：~/.local/bin/uv sync --group dev" >&2
+    fi
   fi
   UVICORN_ARGS+=("${PASSTHRU[@]}")
 }

@@ -5,6 +5,9 @@ DATABASE_URL 兼容旧写法 PSQL_URL；两者都不填时使用下面的默认�
 这样在还没配置数据库时项目依然可以被 import / 生成 OpenAPI 文档。
 """
 
+import os
+import time
+import uuid
 from typing import Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
@@ -35,6 +38,51 @@ DASHSCOPE_EMBEDDING_BATCH_LIMIT = 10
 # 认成「未配置」很重要 —— 否则开发期每个请求都真去连一次远端、拿一个 401，
 # 慢且 noisy，还容易被误判成"网络或模型有问题"。
 _PLACEHOLDER_HINTS = ("your_", "_here", "placeholder", "changeme", "xxxx")
+
+
+# 进程启动时刻（近似值，取本模块首次 import 的时间，UTC epoch 秒）。
+# pydantic-settings 只在实例化那一次读 .env，之后磁盘怎么改都不影响内存里的值，
+# 这个基准就是判断"配置是不是过期了"唯一的锚点。
+BOOT_AT = time.time()
+
+# 判定"改了这个键必须重启才生效"的那几项。刻意不含 APP_SECRET：
+# 它的值属于机密，比较结果一旦被拼进 /health 就有泄露面，
+# 而它变了通常伴随 APP_ID 一起变（那一行已经足够指出"配置过期"）。
+_ENV_SENSITIVE_KEYS = (
+    "QQ_BOT_ADMIN_IDS",
+    "QQ_BOT_ENABLED",
+    "QQ_BOT_DISCOVERY",
+    "QQ_BOT_START_ON_BOOT",
+    "QQ_BOT_REQUIRE_BINDING",
+    "QQ_BOT_INTENT",
+    "QQ_BOT_SANDBOX",
+    "QQ_BOT_ALLOWED_CONVERSATIONS",
+)
+
+
+def read_env_file(path: str | None = None) -> dict[str, str]:
+    """把 .env 里**当前磁盘上**的键值读出来（只读 KEY=VALUE，注释和 export 前缀都跳过）
+
+    不用 python-dotenv：它不在依赖里，为一行 mtime 对比再加一个包不值当。
+    路径可用 KB_ENV_FILE 覆盖 —— 测试必须覆盖它，否则会读到开发者本机真实的 .env，
+    既不确定（那台机器填了什么没人知道）又把本机配置暴露进测试断言。
+    """
+    target = path or os.environ.get("KB_ENV_FILE", ".env")
+    out: dict[str, str] = {}
+    try:
+        with open(target, encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return out
+    for line in lines:
+        text = line.strip()
+        if not text or text.startswith("#") or "=" not in text:
+            continue
+        if text.startswith("export "):
+            text = text[len("export "):].lstrip()
+        key, _, value = text.partition("=")
+        out[key.strip().upper()] = value.strip().strip("'\"")
+    return out
 
 
 class Settings(BaseSettings):
@@ -337,6 +385,82 @@ class Settings(BaseSettings):
     SMTP_FROM: str = ""
     SMTP_SSL: bool = True                 # True=隐式 TLS(465)；False=STARTTLS(587)
 
+    # ---------------- QQ 机器人（WebSocket 长连接车道）----------------
+    # 为什么是长连接而不是 HTTP 回调：本项目没有 HTTPS 也没有公网（TODO §5 已撤销），
+    # qqpybot 自带的回调模式要求 QQ 服务器能主动访问到你的地址，这条前置现在不成立。
+    # 长连接是本机**往外**连平台网关，公网/证书/端口全部不需要。
+    # 三个 key 只进 .env，绝不写进代码或提交。
+    # alias 同时认旧写法：.env.example 里曾经写过没有下划线的 QQBOT_APP_ID，
+    # 而 pydantic-settings 的大小写不敏感**不包含**下划线差异（QQBOT_APP_ID ≠ QQ_BOT_APP_ID），
+    # 不加 alias 就会出现「.env 填了、值却是空」这种最难查的配置问题。
+    QQ_BOT_APP_ID: str = Field(
+        default="", validation_alias=AliasChoices("QQ_BOT_APP_ID", "QQBOT_APP_ID")
+    )
+    QQ_BOT_APP_SECRET: str = Field(
+        default="", validation_alias=AliasChoices("QQ_BOT_APP_SECRET", "QQBOT_APP_SECRET")
+    )
+    # 允许向机器人提问的 QQ 号（openid，逗号分隔）。空 = 谁都不能问。
+    # 注意它和「绑定表」是**两道不同的闸**：白名单只决定“这个人有没有资格问”，
+    # 真正决定“他能读到哪些库”的是 qq_bindings 指向的那个内部账号（TODO §8 铁律：
+    # 以发消息人的身份检索）。少了前一道闸，任何拿到机器人入口的人都能烧 token。
+    QQ_BOT_ADMIN_IDS: str = Field(
+        default="", validation_alias=AliasChoices("QQ_BOT_ADMIN_IDS", "QQ_ADMIN_IDS")
+    )
+    QQ_BOT_ENABLED: bool = False          # 车道总开关：False 时不连网关、不建任务
+    QQ_BOT_SANDBOX: bool = Field(
+        default=False, validation_alias=AliasChoices("QQ_BOT_SANDBOX", "QQBOT_IS_SANDBOX")
+    )  # True = 沙箱环境（网关与 API 域名都换 sandbox.*）          # True = 沙箱环境（网关与 API 域名都换 sandbox.*）
+    QQ_BOT_START_ON_BOOT: bool = False
+    # 必须显式打开才连：长连接会**替全服用户提问**（每条都真烧 token），
+    # 填完 key 就自动上线是不负责任的默认值。
+    # 意图位：订阅哪些事件由这个整数决定，**必须和开放平台后台勾选的意图一致**。
+    # 本机无公网，这个位没能对着文档核（TODO §9 真机清单第 1 项）：
+    # 机器人一条消息都收不到时，先怀疑这里和后台勾选不匹配，再怀疑代码。
+    QQ_BOT_INTENT: int = 1 << 25
+    # 会话白名单（群 group_openid / 单聊 openid，逗号分隔）。默认空 = 全放（个人自用）。
+    # 和钉钉那节刻意相反（那边默认全拒）：这里已经有 QQ 号白名单 + 绑定账号双闸，
+    # 再加一道默认全拒只会让真机测试第一步就“机器人不理我”，查半天是空列表。
+    # 发现模式：把**发消息那个人自己的 openid 回给他**。
+    # 它存在的唯一理由是破一个死锁：白名单要填 openid，而 openid 只有连上之后、
+    # 消息进来之后才会出现在事件体里 —— 也就是说第一次永远连不上（连不上的时候
+    # 日志还只打掩码，抄不到全串）。开了这个开关，第一条消息就会拿到自己的 openid，
+    # 复制进 QQ_BOT_ADMIN_IDS 即可，然后**立刻把它关掉**。
+    #
+    # 风险（必须写清，因为它是"放宽"类开关）：
+    #   * 任何人加了机器人都能收到一句"你的 openid 是 …"。这不泄露别人的 openid
+    #     （只回给发送者本人），也不回答任何知识库内容（白名单那道闸照旧），
+    #     代价是可能被陌生人白刷一条回复；
+    #   * 所以它默认 False，且 snapshot / /health / 网页都会显示 discovery=true，
+    #     免得开着忘了。
+    QQ_BOT_DISCOVERY: bool = False
+    # 运行期由管理员通过 POST /api/v1/qqchat/allow-openid 追加的号。
+    # 为什么要有它：发现模式拿到 openid 之后，原来的路子是"改 .env → 重启服务"，
+    # 而真机调试时那一步最劝退（手机在手上，电脑上去编辑文件、重启、再发一遍）。
+    # 只影响当前进程 —— 和 /gateway/start 同一条规矩，重启后回到 .env。
+    # 所以界面与返回体都必须说"这是临时的"，正式名单仍然写进 QQ_BOT_ADMIN_IDS。
+    QQ_BOT_RUNTIME_ALLOW: str = ""
+    QQ_BOT_ALLOWED_CONVERSATIONS: str = ""
+    # 白名单里的 QQ 号在**还没绑定**时，以哪个内部账号的身份回答。
+    # 留空 = 回落到 ADMIN_USERNAMES 的第一个账号（单人自用部署：机器人读的就是你自己的库）。
+    # 这条是刻意做的"开箱即用"：否则填完 appid/secret/admin_ids 之后
+    # 每条消息都回"请先绑定"，看起来像没接通。
+    # 安全后果必须写清：以管理员身份回答 = 白名单里那个人能读你**全部**知识库。
+    # 要给别人用，就让他走绑定码绑到自己的账号，并把 QQ_BOT_REQUIRE_BINDING 打开。
+    QQ_BOT_OWNER_USERNAME: str = ""
+    QQ_BOT_REQUIRE_BINDING: bool = False   # True = 关掉上面的回落，未绑定一律只回提示
+    # 绑定会话固定到某个库；空 = 用该账号读得到的全部库。必须是 UUID，否则当没配
+    QQ_BOT_DEFAULT_KB_ID: str = ""
+    QQ_BOT_ANSWER_TOP_K: int = 4          # 机器人车道固定召回量（QQ 屏幕小，不给它总结打法的加量）
+    QQ_BOT_MAX_ANSWER_CHARS: int = 1000   # 超长截断：被动回复有长度上限，超了整条发不出去
+    QQ_BOT_RATE_LIMIT_PER_MINUTE: int = 6  # 每个 QQ 号每分钟最多几问（防手快点两次烧两份钱）
+    QQ_BOT_PORT: int = 8082               # 预留：以后要 webhook 模式时用的独立端口（当前未使用）
+    QQ_BOT_CONNECT_TIMEOUT: float = 20.0
+    # 收消息的空闲超时。必须**大于心跳间隔**（hello 给的通常 41s 左右），
+    # 否则群里没人说话时这条连接会被自己判成死连接、每 90 秒重连一次。
+    QQ_BOT_RECV_TIMEOUT: float = 90.0
+    QQ_BOT_RECONNECT_MAX_SECONDS: int = 60
+    QQ_BOT_BIND_TTL_MINUTES: int = 15
+
     # ---------------- 跨域 ----------------
     # 逗号分隔，例如 http://localhost:5173,http://127.0.0.1:5173
     CORS_ORIGINS: str = "*"
@@ -398,6 +522,145 @@ class Settings(BaseSettings):
     @property
     def admin_usernames(self) -> set[str]:
         return {name.strip() for name in self.ADMIN_USERNAMES.split(",") if name.strip()}
+
+    # ---------------- QQ 机器人车道的派生值 ----------------
+    def _split_set(self, raw: str) -> set[str]:
+        """逗号/空格分隔的字符串 -> 集合。白名单类配置统一走这里，别再各处写 split"""
+        return {part.strip() for part in raw.replace(",", " ").split() if part.strip()}
+
+    @property
+    def qq_bot_admin_ids(self) -> set[str]:
+        """允许提问的 QQ 号（openid）集合。空集合 = 谁都不许问（不是“谁都能问”）
+
+        含运行期临时追加的那批（`QQ_BOT_RUNTIME_ALLOW`）：判定只看这一个属性，
+        所以"加完立刻能问"不需要改任何一条闸门的代码。
+        """
+        return self._split_set(self.QQ_BOT_ADMIN_IDS) | self._split_set(self.QQ_BOT_RUNTIME_ALLOW)
+
+    @property
+    def qq_bot_stale_keys(self) -> list[str]:
+        """磁盘 .env 与进程内存值不一致的键名（按 `_ENV_SENSITIVE_KEYS` 的顺序）
+
+        为什么不用「.env 的 mtime 比进程启动时间新就算过期」：那样改一行无关注释、
+        或改了个不影响这条车道的键，/health 就会一路红到有人重启为止。
+        **常年误报的警告等于没有警告**，所以这里逐键比对真实值，只有"改了但没生效"才开口。
+
+        比对口径和加载时一致：集合类按键集合比（顺序和空格变化不算改动），
+        布尔按 pydantic 能认的那几种写法，整数允许 0x/0b 前缀。
+        读不到 .env（没这个文件 / 测试没配 KB_ENV_FILE）时返回空表 —— 宁可不说话，
+        也不要凭一个不存在的路径断言别人配置错了。
+        """
+        on_disk = read_env_file()
+        if not on_disk:
+            return []
+        stale: list[str] = []
+        for key in _ENV_SENSITIVE_KEYS:
+            if key not in on_disk:
+                continue
+            disk_raw = on_disk[key]
+            mem = getattr(self, key, None)
+            if mem is None:
+                continue
+            if isinstance(mem, bool):
+                lowered = disk_raw.strip().lower()
+                if lowered in ("1", "true", "yes", "on"):
+                    same = True
+                elif lowered in ("0", "false", "no", "off", ""):
+                    same = False
+                else:
+                    continue  # 认不出来的写法交给 pydantic 去报错，这里不下判断
+                if same != mem:
+                    stale.append(key)
+            elif isinstance(mem, int):
+                try:
+                    disk_val = int(disk_raw.strip(), 0)
+                except ValueError:
+                    continue
+                if disk_val != mem:
+                    stale.append(key)
+            else:
+                if self._split_set(str(disk_raw)) != self._split_set(str(mem)):
+                    stale.append(key)
+        return stale
+
+    @property
+    def qq_bot_stale_note(self) -> str:
+        """给 /health 的一句话说明；空串 = 配置没有"改了没生效"的项
+
+        这个信号值钱的点在于：症状是"我明明填了 QQ_BOT_ADMIN_IDS，机器人还是不理我"，
+        而 /health 里 allowed_openids=0 看着像解析 bug —— 实际只是进程还是旧配置。
+        2026-12-12 就为这句话排了一轮。
+        """
+        keys = self.qq_bot_stale_keys
+        if not keys:
+            return ""
+        return "磁盘上的 .env 与进程内的值不一致（还没生效）：" + "、".join(keys) + "，重启后端才生效"
+
+    @property
+    def qq_bot_allowed_conversations(self) -> set[str]:
+        return self._split_set(self.QQ_BOT_ALLOWED_CONVERSATIONS)
+
+    @property
+    def qq_bot_credentials_ready(self) -> bool:
+        """appid/secret 齐了没。**只判断非空**：占位串在这里没法区分，
+        真拿假凭证去连网关会一直重连失败，那种噪声由 /health 的 reason 来说明"""
+        return bool(self.QQ_BOT_APP_ID.strip()) and bool(self.QQ_BOT_APP_SECRET.strip())
+
+    @property
+    def qq_bot_ready(self) -> bool:
+        return not self.qq_bot_lane_block_reason
+
+    @property
+    def qq_bot_discovery_active(self) -> bool:
+        """发现模式是否真的生效（总开关关着时它没意义）"""
+        return bool(self.QQ_BOT_DISCOVERY and self.QQ_BOT_ENABLED)
+
+    @property
+    def qq_bot_lane_block_reason(self) -> str:
+        """这条车道现在跑不起来的原因；空串 = 可以跑
+
+        口径和 vision/memory/reset 三条车道完全一致：**降级必须看得见**。
+        机器人不回复是最糟糕的故障形态（用户只会以为“知识库没答案”），
+        所以 /health 与 ./start.sh check 必须能一句话指出卡在哪。
+        """
+        if not self.QQ_BOT_ENABLED:
+            return "QQ_BOT_ENABLED=False，长连接不启动（QQ 机器人不会回复任何消息）"
+        if not self.qq_bot_credentials_ready:
+            return "没配 QQ_BOT_APP_ID / QQ_BOT_APP_SECRET：拿不到 access_token，连不上网关"
+        if not self.qq_bot_admin_ids and not self.QQ_BOT_DISCOVERY:
+            return "QQ_BOT_ADMIN_IDS 为空：没有任何 QQ 号被允许提问（消息会被礼貌拒绝）"
+        if not self.QQ_BOT_START_ON_BOOT:
+            return "QQ_BOT_START_ON_BOOT=False：需要管理员调 POST /api/v1/qqchat/gateway/start 才连"
+        return ""
+
+    @property
+    def qq_bot_manual_block_reason(self) -> str:
+        """**手动**启动长连接时的前置条件；空串 = 可以连
+
+        必须和 `qq_bot_lane_block_reason` 分开，否则是个自相矛盾的闸：
+        那条属性把"QQ_BOT_START_ON_BOOT=False"也算成阻塞原因，
+        而 bridge.start() 拿它当拒绝条件 —— 结果"没配开机自连"这个状态
+        恰好让 /gateway/start 永远返回失败，也就是**这个接口永远不可用**
+        （运维页那个按钮按下去只会看到一句"请调这个按钮"）。
+        开机自连只是"要不要自动跑"，不是"能不能跑"：手动拉起时不该拦。
+        而 QQ_BOT_ENABLED 是总开关（紧急关停用），手动启动必须尊重它。
+        """
+        if not self.QQ_BOT_ENABLED:
+            return "QQ_BOT_ENABLED=False：车道总开关关着（先改配置再启动）"
+        if not self.qq_bot_credentials_ready:
+            return "没配 QQ_BOT_APP_ID / QQ_BOT_APP_SECRET：拿不到 access_token，连不上网关"
+        if not self._split_set(self.QQ_BOT_ADMIN_IDS) and not self.QQ_BOT_DISCOVERY:
+            return "QQ_BOT_ADMIN_IDS 为空：连上了也不会有人能被放行，先把你的 QQ 号填进去"
+        return ""
+
+    @property
+    def qq_bot_default_kb_uuid(self):
+        """配置里的默认库；写成非 UUID 时当没配（不能让一个手误把机器人整条车道打死）"""
+        raw = (self.QQ_BOT_DEFAULT_KB_ID or "").strip()
+        try:
+            return uuid.UUID(raw) if raw else None
+        except (ValueError, TypeError):
+            return None
 
 
     # ---- 兼容旧写法：app/rag/agent.py 里读的是 settings.OPENAI_API_KEY ----

@@ -198,6 +198,90 @@ async def cache_section() -> dict:
     return data
 
 
+def _append_reason(reason: str, extra: str) -> str:
+    """把"配置改了没生效"拼到 reason 后面。两边都可能为空，所以不能无脑拼"""
+    if not extra:
+        return reason
+    return (reason + "；" + extra) if reason else extra
+
+
+def qq_section() -> dict:
+    """QQ 机器人车道的体检：连不连得上、卡在哪、收过几条消息
+
+    和 vision/cache 一样不影响 HTTP 状态码：机器人不通只是「QQ 里问不到」，
+    网页照常能用，打成 503 会让编排系统摘掉一台正常实例。
+    但必须看得见 —— 机器人不回话是最难自查的故障形态。
+    返回体不含 app_secret / access_token（/health 无需鉴权）。
+    """
+    from app.core.config import settings
+
+    # 只在 bridge 用不了的两条降级路径里补这句话：正常情况下 snapshot()['block_reason'] 已带
+    stale = settings.qq_bot_stale_note
+
+    try:
+        from app.integrations.qq import bridge
+    except Exception as exc:  # noqa: BLE001 - 依赖没装/导入失败，都不许炸 /health
+        return {
+            "configured": bool(settings.QQ_BOT_APP_ID.strip()),
+            "enabled": bool(settings.QQ_BOT_ENABLED),
+            "running": False,
+            "connected": False,
+            "ok": False,
+            "reason": _append_reason(f"QQ 模块导入失败 {type(exc).__name__}: {str(exc)[:120]}", stale),
+            "intents": int(settings.QQ_BOT_INTENT),
+            "sandbox": bool(settings.QQ_BOT_SANDBOX),
+            "allowed_openids": len(settings.qq_bot_admin_ids),
+            "discovery": bool(settings.qq_bot_discovery_active),
+            # 键集合必须和 bridge.snapshot() 一致：少一个键，前端读到的就是 undefined
+            "received": 0, "answered": 0, "rejected": 0, "ignored": 0,
+            "was_connected": False, "gateway_session_id": "", "uptime_seconds": 0,
+            "last_event": "", "last_error": "", "last_reply_error": "",
+        }
+
+    try:
+        snap = bridge.snapshot()
+    except Exception as exc:  # noqa: BLE001 - 观测代码出错同样不许把 /health 带走（真中过一次）
+        return {
+            "configured": bool(settings.QQ_BOT_APP_ID.strip()),
+            "enabled": bool(settings.QQ_BOT_ENABLED),
+            "running": False, "connected": False, "ok": False,
+            "reason": _append_reason(f"QQ 状态读取失败 {type(exc).__name__}: {str(exc)[:120]}", stale),
+            "intents": int(settings.QQ_BOT_INTENT),
+            "sandbox": bool(settings.QQ_BOT_SANDBOX),
+            "discovery": bool(settings.qq_bot_discovery_active),
+            "allowed_openids": len(settings.qq_bot_admin_ids),
+            "ignored": 0, "was_connected": False, "last_error": "",
+            "received": 0, "answered": 0, "rejected": 0,
+            "last_event": "", "last_reply_error": "",
+            "gateway_session_id": "", "uptime_seconds": 0,
+        }
+    return {
+        "configured": bool(settings.QQ_BOT_APP_ID.strip()),
+        "enabled": snap["enabled"],
+        "running": snap["running"],
+        "connected": snap["connected"],
+        "ok": snap["connected"],
+        # 已经连上了就不要把"没开机自连"当 reason 报出去：那条是给"还没连"的人看的，
+        # 连上之后还显示它，会让人以为连接有问题（实际 reason 应当为空）。
+        # 不再拼 stale：snapshot() 的 block_reason 里已经带上了，拼两次会重复一句
+        "reason": ("" if snap["connected"] else (snap["block_reason"] or snap["last_error"])),
+        "intents": snap["intents"],
+        "sandbox": snap["sandbox"],
+        "discovery": snap["discovery"],
+        "allowed_openids": snap["allowed_openids"],
+        "received": snap["received"],
+        "answered": snap["answered"],
+        "rejected": snap["rejected"],
+        "ignored": snap["ignored"],
+        "was_connected": snap["was_connected"],
+        "last_event": snap["last_event"],
+        "last_error": snap["last_error"],
+        "last_reply_error": snap["last_reply_error"],
+        "gateway_session_id": snap["gateway_session_id"],
+        "uptime_seconds": snap["uptime_seconds"],
+    }
+
+
 async def health_payload(engine: AsyncEngine | None = None, timeout_seconds: float | None = None) -> tuple[int, dict]:
     """`/health` 的后端：返回 (HTTP 状态码, ApiResponse.data)
 
@@ -228,6 +312,7 @@ async def health_payload(engine: AsyncEngine | None = None, timeout_seconds: flo
             "memory_backend": _memory_section(),
             "vision": _vision_section(),
             "cache": await cache_section(),
+            "qq_bot": qq_section(),
         }
 
     try:
@@ -237,6 +322,7 @@ async def health_payload(engine: AsyncEngine | None = None, timeout_seconds: flo
             "status": "degraded",
             "database": {"ok": False, "ephemeral": False, "error": ERROR_TIMEOUT},
             "cache": await cache_section(),
+            "qq_bot": qq_section(),
         }
     status_code = 200 if info["ok"] else 503
     return status_code, {
@@ -253,4 +339,5 @@ async def health_payload(engine: AsyncEngine | None = None, timeout_seconds: flo
         "memory_backend": _memory_section(),
         "vision": _vision_section(),
         "cache": await cache_section(),
+        "qq_bot": qq_section(),
     }

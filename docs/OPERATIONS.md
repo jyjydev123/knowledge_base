@@ -6,6 +6,7 @@
 
 ```bash
 ./start.sh check                                  # 配置体检（13 项，只读配置不连服务）
+.venv/bin/python scripts/check_qq_token.py     # 只验 QQ 凭证与网关接入点，不建长连接
 tail -f logs/app.log                              # 后端日志（终端那份是 uvicorn，这份是滚动的完整历史）
 grep 耗时 logs/app.log | tail                     # 一次入库的 解析/切块/写库/合计
 curl -s localhost:8000/health | jq .data          # 真连一次库 + 四节车道状态
@@ -40,7 +41,16 @@ redis-cli --scan --pattern 'kb:user:*' | head
 ## 2. `/health` 怎么读
 
 ```json
-{ "status": "ok", "database": {...}, "memory_backend": {...}, "vision": {...}, "cache": {...} }
+{ "status": "ok", "database": {...}, "memory_backend": {...}, "vision": {...}, "cache": {...}, "qq_bot": {...} }
+```
+
+`qq_bot` 一节长这样（**永远不含 app_secret / access_token**，`/health` 是免鉴权接口）：
+
+```json
+{ "configured": true, "enabled": true, "running": true, "connected": true, "ok": true,
+  "reason": "", "intents": 33554432, "sandbox": false, "discovery": false,
+  "allowed_openids": 1, "received": 7, "answered": 5, "rejected": 1, "ignored": 1,
+  "last_event": "C2C_MESSAGE_CREATE", "last_reply_error": "" }
 ```
 
 | 节 | 看什么 | 注意 |
@@ -49,6 +59,7 @@ redis-cli --scan --pattern 'kb:user:*' | head
 | `memory_backend` | `configured` / `ok` / `reason` | `reason` 说清"为什么不记"，比"看起来在跑"重要 |
 | `vision` | `configured`(模型名或 `off`) / `ok` / `reason` / `scanned_pdf` | 没配 key 时图片会安静地停在 `stored`，这里是你唯一的线索 |
 | `cache` | `client_ready`（建了客户端）与 `last_ok`（真通过一次）**是两件事** | Redis 挂了不改 HTTP 状态码（fail-open），别指望探活把它摘掉 |
+| `qq_bot` | `configured` / `running` / `connected` / `reason` / `received` / `ignored` / `discovery` | 不通**不改 HTTP 状态码**（机器人不通只是 QQ 里问不到）；`connected=true` 却 `received=0` = intents 与后台勾选不一致；`discovery=true` 是"临时放宽"，用完必须关 |
 
 ## 3. 备份与恢复（**没演练过的备份等于没有备份**）
 

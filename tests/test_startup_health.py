@@ -16,7 +16,8 @@ from app.core.config import settings
 
 TABLES = {
     "chat_messages", "chat_sessions", "chunks", "documents", "kb_shares",
-    "knowledge_bases", "password_reset_codes", "tokens", "users",
+    "knowledge_bases", "password_reset_codes", "qq_bind_codes", "qq_bindings",
+    "tokens", "users",
 }  # 和 app/db/models.py 里的 __tablename__ 保持一致，加表就要同步这里
 
 
@@ -33,7 +34,7 @@ def call(coro):
 # --------------------------------------------------------------------------
 
 
-def test_期望表清单是六张():
+def test_期望表清单是十一张():
     assert set(startup.expected_tables()) == TABLES
 
 

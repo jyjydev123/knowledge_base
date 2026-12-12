@@ -465,3 +465,99 @@ class KbShare(Base, TimestampMixin):
 
     knowledge_base: Mapped["KnowledgeBase"] = relationship("KnowledgeBase", back_populates="shares")
     grantee: Mapped["User"] = relationship("User", foreign_keys=[grantee_id])
+
+
+class QqBinding(Base, TimestampMixin):
+    """QQ 号（openid）↔ 内部账号的映射 —— 机器人车道的**唯一权限来源**
+
+    为什么必须有这张表（TODO §8 铁律）：机器人收到的消息里只有 openid，
+    它不是我们的 user_id，也**不能**当 user_id 用。检索必须落到某个真实账号上，
+    否则只剩两种做法，都会把权限做穿：
+        * 借库主人的身份回答 → 任何被允许提问的人都能读走我全部知识库；
+        * 谁都不许读 → 机器人答不出东西，这条车道等于没做。
+    所以：先绑定，再以**发消息那个人自己的身份**检索，读不到的库就是读不到。
+
+    各列挡的事：
+      * openid UNIQUE     → 一个 QQ 号只能绑一个账号。抢绑时**先到先得**，
+                            换绑必须先由登录用户在网页上解绑（不能凭一条消息改归属）
+      * user_id CASCADE   → 注销账号时映射自动消失，不留孤儿（否则 openid 被复用时
+                            会指向一个不存在的用户，机器人从此只回"未绑定"，查不到原因）
+      * session_id SET NULL → 这条车道的会话**固定复用一条**。放在这里而不是给
+                            chat_sessions 加 agent 列：改动面最小，删了映射只是重新开始对话，
+                            不丢历史。会话被删时置空 → 下一条消息自动新开一轮
+      * channel           → 当初从哪类会话绑的（c2c/group/guild），排障用
+      * nickname          → 绑定时对方给的昵称快照，仅用于网页上"这是哪个号"的可读展示。
+                            **不参与任何判定**（昵称是对方可以随便改的字符串）
+      * last_seen_at      → 这个号最后一次说话的时间，/health 与运维页判断车道是否还活着
+
+    openid 是**平台内**的稳定标识，不是手机号也不是 QQ 号，明文入库可以接受；
+    但库里一旦泄漏，攻击者仍然只能拿到"哪些号绑了哪些账号"，拿不到密码或 token。
+    """
+
+    __tablename__ = "qq_bindings"
+    __table_args__ = (
+        # 热路径两条：按 openid 查绑定（每条消息都要）、按 user_id 查我绑了几个号（网页列表）
+        Index("ix_qq_binding_user", "user_id"),
+        Index("ix_qq_binding_last_seen", "last_seen_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID_TYPE, primary_key=True, default=uuid.uuid4)
+    openid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID_TYPE, ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True
+    )
+    channel: Mapped[str] = mapped_column(
+        String(16), default="c2c", server_default=text("'c2c'"), nullable=False
+    )
+    nickname: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_by: Mapped[str] = mapped_column(
+        String(16), default="code", server_default=text("'code'"), nullable=False
+    )  # code=绑定码兑换 / whitelist=白名单回落时自动登记（见 binding.ensure_fallback_binding）
+       #  这一列**不参与任何权限判定**，只回答"这行是怎么来的"：解绑时该说哪句实话靠它
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class QqBindCode(Base):
+    """一次性**绑定验证码**：网页签发给 QQ 号，用户把码发给机器人完成认领
+
+    形状刻意抄 PasswordResetCode，因为要挡的是同一类东西（短码在线爆破）：
+    6 位数字只有 10^6 种可能，**存 sha256 等于没存**，必须 bcrypt + 尝试次数上限。
+
+    为什么走验证码而不是直接告诉用户 openid 让他填：
+      普通用户拿不到自己的 openid（它不在 QQ 界面上，只在机器人日志里）。
+      反过来"你在机器人里发一句 /bind 6621，网页这边就绑上"是零认知成本的，
+      而且天然证明**操作网页的人和发消息的人是同一个人**（这正是要验的事）。
+
+    各列挡的事：
+      * code_hash bcrypt  → 见上。库里看不到明文码，因此也不提供"再显示一次"
+      * user_id CASCADE   → 账号注销，未用的码立刻作废
+      * expires_at        → QQ_BOT_BIND_TTL_MINUTES，默认 15 分钟：比忘记密码更短，
+                            因为这条流程是人在手机前主动完成的，不需要长窗口
+      * used_at           → 一次性：兑换/作废之后即使没过期也不能再用
+      * attempts          → 到上限直接作废该条（同一号连续瞎猜也猜不到）
+      * openid            → 兑换成功时写入，用于审计"这个码被哪个号用掉了"。
+                            **不建唯一约束**：抢绑失败的那次尝试也要留痕，
+                            否则将来查"为什么这个号绑不上"完全没有线索
+    """
+
+    __tablename__ = "qq_bind_codes"
+    __table_args__ = (
+        Index("ix_qq_bind_code_user_created", "user_id", "created_at"),
+        Index("ix_qq_bind_code_expires", "expires_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID_TYPE, primary_key=True, default=uuid.uuid4)
+    code_hash: Mapped[str] = mapped_column(String(72), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID_TYPE, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"), nullable=False)
+    openid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("CURRENT_TIMESTAMP"), nullable=False
+    )

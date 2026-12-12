@@ -185,7 +185,9 @@ async def send_code(
 
     限流三层，故意不合并：
       * 同账号冷却 —— **查库**，Redis 关掉/被清也照样生效，这是兜底的那层；
-      * 同 IP 窗口 —— 走 Redis 计数器，没有 Redis 就是 None（fail-open）；
+      * 同 IP 窗口 —— 走 `cache.incr`。**Redis 缺席时它会退回进程内窗口**
+        （旧版本在这里返回 None 并 fail-open，于是"IP 每小时 N 次"在本机
+        这种没装 Redis 的部署形态下形同虚设；多 worker 时现在是每 worker 各限各的）；
       * 尝试次数 —— 在 `verify_and_reset` 里按条计数，防在线爆破 10^6。
     """
     if user is None:

@@ -50,7 +50,7 @@ cd 项目根
 cp .env.example .env && $EDITOR .env      # 至少要填：DATABASE_URL / SECRET_KEY / 两把 key
 .venv/bin/python scripts/init_db.py       # 建表（真源是 app/db/models.py）
 .venv/bin/python scripts/init_db.py --check
-./start.sh check                          # 11 项配置体检（只读配置，不连服务）
+./start.sh check                          # 18 项配置体检（只读配置，不连服务）
 ./start.sh                                # 后端；或 ./start.sh all 连前端一起
 
 curl -s localhost:8000/health | head -c 400
@@ -105,10 +105,13 @@ NO_RELOAD=1 ./start.sh      # 手机联调时关热重载：改一行代码就�
 
 ### B. 服务器常驻（systemd）
 
-**⚠️ 必须单 worker（`--workers 1`）**：两样状态是进程内的——
+**⚠️ 必须单 worker（`--workers 1`）**：三样状态是进程内的——
 ① 生成注册表（`/stop` 靠它，多 worker 时 stop 请求落到别的进程就失效）
-② 短期记忆窗口（多 worker = 每个进程一份窗口，答着答着就"忘了前面"）。
-要上多 worker，先把 TODO §3 的 Redis 广播 / 窗口重建做掉。
+② 短期记忆窗口（多 worker = 每个进程一份窗口，答着答着就"忘了前面"）
+③ **QQ 长连接**（每个 worker 都会连一条网关，于是**同一条消息被回答好几遍**，
+   还各自烧一份 token；`QQ_BOT_START_ON_BOOT=True` 时这个坑必踩）。
+要上多 worker，先把 TODO §3 的 Redis 广播 / 窗口重建做掉，并且给 QQ 网关加
+"只有一个进程持有连接"的选主（本机单实例部署不需要，别提前做）。
 
 ```ini
 # /etc/systemd/system/kb-api.service
@@ -187,7 +190,10 @@ your.domain { reverse_proxy 127.0.0.1:8000 }
 - [ ] `CORS_ORIGINS` 收成具体 origin（确认 `allow_credentials` 没被 `*` 静默关掉）
 - [ ] 数据库换专用角色 + 只授 `knowledge_base` 一个库；`SQL_ECHO=False`
 - [ ] `DB_STRICT_STARTUP=True`（缺表拒绝启动，让编排摘实例而不是端着一个残废服务）
-- [ ] HTTPS + 反代 SSE 两个参数；`--workers 1` 或者已经做完 Redis 广播
+- [ ] HTTPS + 反代 SSE 两个参数；`--workers 1` 或者已经做完 Redis 广播（含 QQ 网关选主）
+- [ ] 上线才把 `QQ_BOT_ENABLED` / `QQ_BOT_START_ON_BOOT` 打开，并把
+      `QQ_BOT_REQUIRE_BINDING=True` + `QQ_BOT_OWNER_USERNAME` 留空 + `QQ_BOT_ADMIN_IDS` 收紧
+      （本机自用那套宽松回落**不能**带到公网，理由见 `docs/QQBOT.md` §2）
 - [ ] `data/`、`var/` 落在有备份的卷上，并配磁盘配额（上传是 20MB/张，被刷就是磁盘事故）
 - [ ] 备份与恢复演练过一次（见 `docs/OPERATIONS.md` §3）
 - [x] 日志层已统一（`app/core/logging_conf.py`）：`logs/app.log` 滚动、每条带 `request_id`、

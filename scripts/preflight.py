@@ -58,6 +58,23 @@ def build_checks() -> list[tuple[str, bool, str]]:
     vector_block = vector_lane_block_reason()
     memory_block = settings.memory_lane_block_reason
 
+    # QQ 车道的判定刻意用 manual 那条口径，不用 lane_block_reason：
+    # 后者把「QQ_BOT_START_ON_BOOT=False」也算成阻塞原因，而**不自动连才是本项目的推荐配置**
+    # （填完凭证就自动上线 = 在没人盯着的时候挂着计费接口）。
+    # 用 lane 的结果就是：照推荐配的人永远看到红色 !!，以为环境坏了。
+    # 这和 /gateway/start 曾经被自己的配置挡死是同一个 bug 的两个面（见 config 注释）。
+    if not settings.QQ_BOT_ENABLED:
+        qq_ok, qq_verdict = True, '  → 未启用（可选通道，不影响其它功能）'
+    elif settings.qq_bot_manual_block_reason:
+        qq_ok, qq_verdict = False, f'  → {settings.qq_bot_manual_block_reason}'
+    elif not settings.QQ_BOT_START_ON_BOOT:
+        qq_ok, qq_verdict = True, (
+            '  → 可以连，但要手动拉起（网页「我的 → QQ 机器人」或 POST /api/v1/qqchat/gateway/start）；'
+            '想开机自连再设 QQ_BOT_START_ON_BOOT=True'
+        )
+    else:
+        qq_ok, qq_verdict = True, '  → 启动时自动连接'
+
     # 端点与模型对不上是这类"多家 OpenAI 兼容协议"配置最容易犯的错：
     # 模型写 deepseek-chat、base 却指向 api.openai.com，请求发出去只会拿到 4xx，
     # 而对方的报错信息里不会提"你 base 配错了"半个字（本项目 .env 就中过一次）。
@@ -184,6 +201,20 @@ def build_checks() -> list[tuple[str, bool, str]]:
             + ('  ← 0=关闭，乱码 PDF 会一路入库（历史数据用 scripts/check_document_quality.py 扫）'
                if settings.PARSE_GARBLED_MAX_RATIO <= 0 else '')
             + '；历史文档另跑 scripts/check_document_quality.py',
+        ),
+        (
+            # 车道没启用时**不算问题**（ok=True）：QQ 机器人是可选通道，
+            # 打红色 !! 会让人以为环境坏了，而真正该提醒的是"启用了却起不来"
+            'QQ 机器人',
+            qq_ok,
+            f'ENABLED={settings.QQ_BOT_ENABLED} 开机自连={settings.QQ_BOT_START_ON_BOOT} '
+            f'沙箱={settings.QQ_BOT_SANDBOX} intents={settings.QQ_BOT_INTENT} '
+            f'白名单={len(settings.qq_bot_admin_ids)}个 必须绑定={settings.QQ_BOT_REQUIRE_BINDING} '
+            f'限流={settings.QQ_BOT_RATE_LIMIT_PER_MINUTE}/分钟 答案上限={settings.QQ_BOT_MAX_ANSWER_CHARS}字'
+            + (' 发现模式=开' if settings.qq_bot_discovery_active else '')
+            + ('  ⚠ 发现模式记得关（拿到 openid 后填白名单再关掉）'
+               if settings.qq_bot_discovery_active else '')
+            + qq_verdict,
         ),
         (
             '启动策略',

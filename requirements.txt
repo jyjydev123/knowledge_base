@@ -47,8 +47,18 @@ langgraph-checkpoint==4.3.1
 # 注：langgraph.store.postgres 不在 langgraph 里，在 langgraph-checkpoint-postgres；
 #     没装就没有 PostgresStore（长期记忆走的是 PGVector 这条路，不依赖它）。
 
+# ---------- QQ 机器人车道（app/integrations/qq/） ----------
+# qqpybot 提供换票 / REST / Event 信封，但它**只有 webhook 模式**，
+# 长连接网关是自己在 gateway.py 里写的，所以直接 import websockets。
+# websockets 此前只是 uvicorn[standard] 的传递依赖（而本项目的 uvicorn 没带 extras），
+# 不写死这一行的话：照本文件装的新环境在 app.main 导入链上就 ImportError，
+# 症状是"只是加了个 QQ 机器人，怎么整个网页都打不开了"。
+qqpybot==0.1.0
+websockets==17.4
+
 # ---------- 视觉车道（图片→描述）的可选依赖 ----------
 # Pillow：送模型前等比缩放 + EXIF 转正。没装也能跑，但超限的大图会明确报错而不是自动压缩
 Pillow>=10.0.0
 # PyMuPDF：只有打开 SCANNED_PDF_VISION=True（扫描件 PDF 逐页兜底）才需要，所以默认注释
 # PyMuPDF>=1.24.0
+

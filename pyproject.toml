@@ -24,6 +24,8 @@ dependencies = [
     "pgvector>=0.3.6",
     "langchain-text-splitters>=1.1.3",
     "redis>=8.1.0",
+    "qqpybot>=0.1.0",
+    "websockets>=13.0",   # 自写的 QQ 长连接网关直接 import 它，不能只当 uvicorn 的传递依赖
 ]
 
 [dependency-groups]
@@ -31,6 +33,13 @@ dev = [
     "aiosqlite>=0.20.0",   # 测试用 SQLite（不依赖本机 PG）
     "httpx>=0.27.0",        # fastapi TestClient 需要
     "pytest>=8.3.0",
+    # uvicorn 的 --reload-include 只在 watchfiles 存在时才生效：
+    # 没装时它会落到 StatReload，而 StatReload 只 rglob("*.py")，
+    # 并且**只是打一行 warning 就继续跑**（site-packages/uvicorn/supervisors/statreload.py:25）。
+    # 于是 start.sh 里的 `--reload-include .env` 变成空操作：改完 .env 不重启，
+    # 进程里还是旧配置，症状是"明明填了 QQ_BOT_ADMIN_IDS，allowed_openids 还是 0"。
+    # 少了这个包，那行参数就是纯装饰，所以必须写进清单而不是靠人手工 pip install。
+    "watchfiles>=1.0.0",
 ]
 
 [tool.uv]

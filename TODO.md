@@ -5,12 +5,12 @@
 > **§3 / §5 / §7 只留标题不删** —— 代码注释与 `docs/` 里有二十多处 `TODO §N` 引用要落地，标题没了那些就指空。
 > ⚠️ "撤销排期"不等于"问题解决了"，那些洞还在，只是不再规划。
 
-已完成并测过的不列在这里：35 条端点、切块入库、向量化、检索三车道、两层记忆、SSE 与结构化输出、
+已完成并测过的不列在这里：41 条端点（含 **QQ 机器人车道 5 条**，见 §8.7）、切块入库、向量化、检索三车道、两层记忆、SSE 与结构化输出、
 Redis 旁路缓存、健康检查、**视觉车道（图片→描述）**、磁盘对账脚本、启动体检、前端第一版，
 本轮补的三件事也不列了：**统一日志层**（`logs/app.log` + request_id）、**忘记密码**
 （一次性重置令牌 + 前端重置页）、**检索质量**（整篇通读车道 / 每篇配额分摊 / 追问补全检索串 /
 乱码闸门 / 修 `check_embedding_ctx_length` 让向量车道第一次真的在跑）
-—— **524 passed / 20 个测试文件**，细节与踩坑见 `README.md` 与 `DEVELOPMENT.md` §12。
+—— **643 passed / 23 个测试文件**，细节与踩坑见 `README.md` 与 `DEVELOPMENT.md` §12。
 
 ---
 
@@ -25,10 +25,10 @@ Redis 旁路缓存、健康检查、**视觉车道（图片→描述）**、磁�
 本节只留顺序和前置，别在两个文件里各抄一遍。
 
 ```bash
-sudo systemctl start postgresql@17-main        # 已确认：PG17 起着、\dt 有 11 张（我们的 9 张 + langchain 自建 2 张）、vector 0.8.7 在库内
-psql -U postgres -h 127.0.0.1 -d knowledge_base -c '\dt'  # 11 张：我们的 9 张 + langchain 自建 2 张
+sudo systemctl start postgresql@17-main        # 已确认：PG17 起着、\dt 有 13 张（我们的 11 张 + langchain 自建 2 张）、vector 0.8.7 在库内
+psql -U postgres -h 127.0.0.1 -d knowledge_base -c '\dt'  # 13 张：我们的 11 张 + langchain 自建 2 张
 .venv/bin/python scripts/prune_data.py --apply # 先清测试遗留，否则 §1.3 的孤儿核对全是噪声
-./start.sh check                               # 11 项配置体检，全 OK 再往下
+./start.sh check                               # 18 项配置体检，全 OK 再往下
 SQL_ECHO=False ./start.sh all                  # 关 SQL 回显（否则刷屏）；后端日志同时进 logs/app.log
 # 浏览器 http://<本机局域网IP>:5173
 ```
@@ -178,6 +178,33 @@ alembic（加表走 `init_db.py`、改列手工 DDL，见 DEPLOYMENT §8；本�
 `chat_sessions.agent` 不加（§5）、`chunks` 不再加列（当初 `embedding` 就是这么定的）。
 **§7.5** `DEVELOPMENT.md` §7.5 引用的"图片多模态直答（B 路线）"不做 —— 要等多模态 LLM 便宜到能替掉
 现在的"图片→描述→同一条切块链路"（A 路线）为止。
+
+---
+
+## 8.7 QQ 机器人（**已实现，待真机**）
+
+代码与测试都在（`tests/test_qq_bot.py` 84 条，无网络无凭证也能跑），
+缺的只有**平台侧的一次配置 + 一次真机**。设计与排障顺序写在 `docs/QQBOT.md`。
+
+| 要做的事 | 命令 / 位置 |
+| --- | --- |
+| 拿 appid / secret | QQ 开放平台 → 你的机器人 → 开发管理 |
+| 先验凭证 | `.venv/bin/python scripts/check_qq_token.py`（只换票 + 取 wss 地址，不建长连接） |
+| 填进 `.env` | `QQ_BOT_APP_ID` / `QQ_BOT_APP_SECRET` / `QQ_BOT_ENABLED=True`（17 个键已在文件里，空值待填） |
+| **拿到自己的 openid** | 首次是死锁：白名单要 openid，而 openid 只有连上后才有 → 临时 `QQ_BOT_DISCOVERY=True` + 白名单留空，起连接后随便发一句，机器人会把**你自己的** openid 回给你；填进 `QQ_BOT_ADMIN_IDS` 后**立刻把这个开关关回 False**（见 `docs/QQBOT.md` §4b） |
+| intents 对齐 | 后台勾选必须等于 `QQ_BOT_INTENT`（默认 33554432 = 群@）。不一致的症状是**连接绿的不回话** |
+| 建两张新表 | ✅ 已做（2026-12-08 实测 `init_db.py --check` 11 张齐、原有数据未动） |
+| 拉起长连接 | 网页「我的 → QQ 机器人 → 长连接」，或
+  `curl -X POST localhost:8000/api/v1/qqchat/gateway/start -H "Authorization: Bearer <管理员token>"`。
+  **没有 `./start.sh qq` 这个模式**（刻意不加：另起一个进程连网关 = 两条连接收同一份消息，
+  同一条提问被答两遍、烧两份钱；常驻请打开 `QQ_BOT_START_ON_BOOT=True`，见 `docs/DEPLOYMENT.md` §B） |
+| 真机验收 | `docs/TESTPLAN.md` **§1.15**（TC-QQ-00~17） |
+
+✅ 2026-12-12 已用真凭证实测：接入点 `wss://api.sgroup.qq.com/websocket`、op 码序列、
+心跳单位（平台给 41250 = 毫秒）、READY 字段（只有 session_id/shard/user/version，
+**没有 application**）、连接稳定 115 秒 —— 表在 `docs/QQBOT.md` §5。
+⚠️ 仍没依据的两处：**被动回复的时效与配额**、**断线期间事件是否补投**（我们一律重新
+IDENTIFY）。连不上先按 §5/§7 对，别改业务代码。
 
 ---
 

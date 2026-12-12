@@ -8,7 +8,7 @@
 
 ```bash
 sudo systemctl start postgresql@17-main        # PG 17，端口 5432
-.venv/bin/python scripts/init_db.py --check    # 我们的 9 张表齐（本轮改成 password_reset_codes）
+.venv/bin/python scripts/init_db.py --check    # 我们的 11 张表齐（含 qq_bindings / qq_bind_codes）
 psql -U postgres -h 127.0.0.1 -d knowledge_base -c '\dt'
 .venv/bin/python scripts/prune_data.py --apply # 先清测试遗留，否则 §1.3 的孤儿核对全是噪声
 ./start.sh check                               # 11 项全 OK 再往下
@@ -21,7 +21,7 @@ SQL_ECHO=False ./start.sh all                  # 关 SQL 回显（否则刷屏�
 
 | # | 操作 | 预期 | 实际 | 判定 |
 | --- | --- | --- | --- | --- |
-| TC-DB-01 | `curl -s localhost:8000/health \| jq .data` | `status=ok`、`missing_tables=[]`；四节 `database/memory_backend/vision/cache` 都在 | | |
+| TC-DB-01 | `curl -s localhost:8000/health \| jq .data` | `status=ok`、`missing_tables=[]`；五节 `database/memory_backend/vision/cache/qq_bot` 都在 | | |
 | TC-DB-02 | 读 `cache` 节 | `client_ready` 与 `last_ok` 分开看（前者=建了客户端，后者=真通过一次） | | |
 | TC-DB-03 | `psql` 里 `DROP TABLE chunks;` 再打 `/health` | **503** + msg 指到 `scripts/init_db.py` | | |
 | TC-DB-04 | 补表后 `DB_STRICT_STARTUP=True ./start.sh` | 缺表时**拒绝启动**（不是带着缺表起来）；验完改回 `False` | | |
@@ -119,7 +119,7 @@ SQL_ECHO=False ./start.sh all                  # 关 SQL 回显（否则刷屏�
 
 | # | 操作 | 预期 | 实际 | 判定 |
 | --- | --- | --- | --- | --- |
-| TC-MEM-01 | 聊完一轮后 `psql -c '\dt'` | 一共 **11 张**：我们的 9 张 + PGVector 自建的 `langchain_pg_collection` / `langchain_pg_embedding`；`select name from langchain_pg_collection;` 里出现 `kb_documents` 与 `long_term_memory`（⚠️ 它们是 **collection 名不是表名**，两类向量同住 `langchain_pg_embedding`，靠 `collection_id` 区分） | | |
+| TC-MEM-01 | 聊完一轮后 `psql -c '\dt'` | 一共 **13 张**：我们的 11 张 + PGVector 自建的 `langchain_pg_collection` / `langchain_pg_embedding`；`select name from langchain_pg_collection;` 里出现 `kb_documents` 与 `long_term_memory`（⚠️ 它们是 **collection 名不是表名**，两类向量同住 `langchain_pg_embedding`，靠 `collection_id` 区分） | | |
 | TC-MEM-02 | A 会话说过事实 → 新建 B 会话提问 | 带得上（相关才进 prompt） | | |
 | TC-MEM-03 | 换账号问同样的话 | **检不到**别人的记忆 | | |
 | TC-MEM-04 | 同一事实连说三次 | 判重生效，不多条 | | |
@@ -225,6 +225,37 @@ SQL_ECHO=False ./start.sh all                  # 关 SQL 回显（否则刷屏�
 | TC-EXP-08 | 导出时正文很长（一份总结上万字） | 正常出文件；超过 `EXPORT_MAX_CHARS` 时 501 并说清上限，而不是生成半个文档 | | |
 
 
+## 1.15 QQ 机器人车道（本轮新增，重点）
+
+设计说明在 `docs/QQBOT.md`：§5 列了**已用真凭证实测过的协议事实**与**仍未核实的两处**
+（被动回复时效、断线事件是否补投）。
+开工前先跑 `.venv/bin/python scripts/check_qq_token.py`（只验凭证与网关接入点、不建长连接），
+它把「换不到票」和「连上但不回话」分开。后台要把消息接收方式选**长连接**。
+
+这一节只验两件事：**通道接通了** + **权限没做穿**。判定口径不看配置，看行为。
+
+| # | 操作 | 预期 | 实际 | 判定 |
+| --- | --- | --- | --- | --- |
+| TC-QQ-00 | 首次配置：`QQ_BOT_DISCOVERY=True` + 白名单留空 + 起长连接，然后私聊机器人任意一句 | 回一句含**你自己的 openid 全串**的话；把全串填进 `QQ_BOT_ADMIN_IDS` 后把开关关回 False 并重启 | | |
+| TC-QQ-01 | `./start.sh check` | 有一行「QQ 机器人」：没启用、或**推荐的手动拉起**都算 OK（回归：这行曾把 `START_ON_BOOT=False` 判成 `!!`，照推荐配的人永远看到红色）；开着发现模式时带 `发现模式=开` 与关掉的提醒 | | |
+| TC-QQ-02 | `curl -s localhost:8000/health \| .venv/bin/python -m json.tool` | `qq_bot` 一节 20 键齐（含 `discovery` / `ignored` / `was_connected`）；**整段响应里搜不到 app_secret / token** | | |
+| TC-QQ-03 | 网页「我的 → QQ 机器人」点获取绑定码 | 出 6 位码 + 有效期倒计时 + 那句 `/bind xxx`；刷新页面后码不再显示（库里只有 bcrypt） | | |
+| TC-QQ-04 | 把 `/bind 码` 发给机器人 | 回「绑定成功」；网页状态里出现这个号（openid **掩码**） | | |
+| TC-QQ-05 | 用**别人**的登录态调 `DELETE /qqchat/bindings/{id}` | 404 且原绑定还在（否则绑定 id 就是枚举机） | | |
+| TC-QQ-06 | 白名单外的号发一句话 | 回「不在允许提问的名单里」，且 `received=1 rejected=1`（日志里查不到任何检索记录） | | |
+| TC-QQ-07 | 未绑定的号（但**在**白名单里）提问 | 单人自用形态应直接回答；日志有「来源=owner-fallback」 | | |
+| TC-QQ-08 | 把 `QQ_BOT_REQUIRE_BINDING=True` 再问一次 | 只回「还没有绑定」，**绝不**回答内容（这条是越权底线） | | |
+| TC-QQ-09 | 群里发一句没 @机器人 的闲聊 | **完全沉默**；`ignored=1` 而 `rejected` 不变（计入拒绝会把设计意图读成攻击） | | |
+| TC-QQ-10 | 群里 @机器人 提问 | 正常回答，且正文里不含 `<@!数字>` 那串占位（`clean_question` 没剥 = 拿 openid 去检索） | | |
+| TC-QQ-11 | 连问两轮：「报销流程是什么」→「那需要谁签字」 | 第二轮接得上上下文；`chat_sessions` 里这条车道**只有一条**会话（多轮追问答不上就是这里断的） | | |
+| TC-QQ-12 | 管理员点「拉起长连接」 | 200 且 `/health` 的 `running=true`；`connected` 若仍 false，`reason` 必须说清卡在哪（intents 不一致 / token 取不到 / 未发布） | | |
+| TC-QQ-13 | 同上但没配 `QQ_BOT_START_ON_BOOT` | **必须能启动**（回归：这个接口曾经被自己的配置挡死，永远返回失败） | | |
+| TC-QQ-14 | 发一条图片消息 | 回一句人话（带 `[图片]` 说明当前读不了图），不许静默也不许把 JSON 当问题去检索 | | |
+| TC-QQ-15 | 开着发现模式，先 `curl /health` 再 `GET /api/v1/qqchat/status` | 两处都返回 `discovery=true`，网页面板亮红标签 —— 这是"开着忘了"唯一的防线 | | |
+| TC-QQ-16 | 连续发三次错绑定码（每次都不存在） | 第三次起回「尝试太频繁」；`select attempts from qq_bind_codes` 在涨（**本机没 Redis**，靠的就是这个上界 + 进程内窗口） | | |
+| TC-QQ-17 | 重启服务后**第一件事**就 `curl /health` | 200 且 `data.qq_bot` 二十键齐 —— 这条测的是"没有测试夹具兜着"的冷启动（曾经直接 500） | | |
+| TC-QQ-18 | 挂着服务观察 2 分钟，`curl -s localhost:8000/health | jq .data.qq_bot` | `connected` 始终 true，日志无「心跳连续…无回执」；空闲时 `ignored`/`rejected` 不涨 | | |
+
 ## 通过标准
 
 - §1.1–§1.3 全绿才算"后端能上真库"；
@@ -232,6 +263,8 @@ SQL_ECHO=False ./start.sh all                  # 关 SQL 回显（否则刷屏�
 - §1.6 的 TC-CHAT-01/02/03 全绿才算"对话可用"（前端才考虑 commit 与打包）；
 - §1.10 全绿才开 M9（Capacitor），顺序不能反；
 - §1.11 里 TC-PWD-02/05/06 与 TC-LOG-01/04 是**安全与可运维**的底线，任一不过就别上线；
+- §1.15 里 TC-QQ-00/02/06/08/09 是**机器人这条车道能不能用**的底线（闸门顺序错一条就是越权；
+  意图位不对则是"连接绿了但不理人"）；
 - §1.14 里 TC-MODE-01/03 与 TC-EXP-01/03/06 是**这轮功能能不能用**的底线（分析打法不写「需要外部资料」就等于没实现；导出越权是最贵的那种 bug）；
 - §1.13 里 TC-NOTE-02/03 是**随手记能不能用**的底线（存进去却召不回来 = 只是把文本扔进一个文件）；
 - §1.12 里 TC-QE-01/02/07 是**能不能用**的底线：全貌问题答不上、无资料时敢编、乱码文件还能入库，

@@ -20,7 +20,7 @@ os.environ.setdefault("DOCUMENT_INDEX_ON_UPLOAD", "False")
 # 测试车道**不许把原件写进仓库的 data/**。上传那几组用例走的是真路径规则
 # （settings.DATA_DIR 默认 "data"），文件真写到工作区，而库是跑完就丢的临时 SQLite ——
 # 于是每跑一次全量 data/ 下就多几十个 data/{uuid}/{uuid}/* 孤儿（2026-11-28 实测一轮 15 个，
-# 详见 README「为什么 data/ 会莫名多出一堆 uuid 目录」）。现在整棵树挪到 data/test-run，
+# 详见 README「为什么 data/ 会莫名多出一堆 uuid 目录」）。现在整棵树挪到 data/test-run， 
 # 会话结束由 _cleanup_scratch_dirs 连根删掉：data/ 重新只装用户真的上传过的原件。
 # 用 setdefault：外部（CI/本地）显式指定就听外部的，下面那个清理也有护栏，不会误删真目录。
 os.environ.setdefault("DATA_DIR", "data/test-run")
@@ -46,6 +46,30 @@ os.environ.setdefault("REDIS_ENABLED", "False")
 # （需要"有 key"场景的用例自己在 monkeypatch 里造，不靠本机环境。）
 os.environ["LLM_API_KEY"] = ""
 os.environ["EMBEDDING_API_KEY"] = ""
+# QQ 车道**必须在测试车道彻底断开**：真机上你会把 .env 填成
+# QQ_BOT_ENABLED=True + QQ_BOT_START_ON_BOOT=True（那正是上线形态），
+# 而这里的每一条 `with TestClient(app)` 都会走 lifespan ——
+# 不钉死的话测试进程会去连真的 QQ 网关，拿临时 SQLite 当业务库回答真消息，
+# 顺带留下几十个疯狂重连的后台任务。凭证一起置空：双保险，
+# 就算哪天有人只改了 ENABLED 也连不上。
+os.environ["QQ_BOT_ENABLED"] = "False"
+os.environ["QQ_BOT_START_ON_BOOT"] = "False"
+os.environ["QQ_BOT_APP_ID"] = ""
+os.environ["QQ_BOT_APP_SECRET"] = ""
+os.environ["QQ_BOT_ADMIN_IDS"] = ""
+# 剩下的行为开关也一起钉：真机联调时你会把 DISCOVERY 打开（首次拿 openid 的必经动作），
+# 而它一改，"白名单为空就该拒绝"这类断言的语义就反了 —— 测试会红得毫无道理，
+# 而且只在"已经填过 .env 的那台机器"上复现。口径同上面两个 API key：硬置空，不用 setdefault。
+os.environ["QQ_BOT_DISCOVERY"] = "False"
+os.environ["QQ_BOT_REQUIRE_BINDING"] = "False"
+os.environ["QQ_BOT_OWNER_USERNAME"] = ""
+os.environ["QQ_BOT_DEFAULT_KB_ID"] = ""
+os.environ["QQ_BOT_ALLOWED_CONVERSATIONS"] = ""
+# 「改了 .env 但没重启」检测（settings.qq_bot_stale_keys）读的是**磁盘上的 .env 文件**，
+# 而上面这批用的是 os.environ —— 两者永远不一致（本机 .env 里填的是真 openid），
+# 不指到一个不存在的路径，block_reason 就会多出一句"配置还没生效"，
+# 把所有对着这句话断言的用例搞成"只在这台机器上红"。指过去之后它恒定返回空表。
+os.environ["KB_ENV_FILE"] = "/nonexistent/kb-tests/no-such.env"   # 字面量：此处 Path 还没 import
 
 from pathlib import Path  # noqa: E402
 
@@ -56,6 +80,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine  # no
 from sqlalchemy.pool import NullPool  # noqa: E402
 
 from app.api.deps import get_session_factory
+from app.core import cache as cache_module
 from app.db import models  # noqa: F401,E402  建表前必须导入，否则表不在 metadata 里
 from app.db.base import Base  # noqa: E402
 from app.db.psql_config import get_db  # noqa: E402
@@ -99,6 +124,20 @@ def _cleanup_scratch_dirs():
             continue
         shutil.rmtree(root, ignore_errors=True)
         print(f"\n[conftest] 已清理测试临时目录 {root}")
+
+
+@pytest.fixture(autouse=True)
+def _reset_local_counters():
+    """每条用例前清掉进程内限流/防爆破计数器
+
+    `cache.incr` 在 Redis 缺席时会退回进程内窗口（因为本机没装 Redis，
+    而限流不能因此失效）。既然是进程级状态，就必须像 registry 一样按用例清零，
+    否则跑到第十几条 forgot_password 的用例会莫名拿到 429 —— 那种失败
+    换个执行顺序就消失，比真 bug 更难查。
+    """
+    cache_module.reset_local_counts()
+    yield
+    cache_module.reset_local_counts()
 
 
 @pytest.fixture()

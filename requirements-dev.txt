@@ -4,3 +4,10 @@
 pytest==9.2.0                                    # .venv/bin/python -m pytest
 httpx==0.28.1                                    # fastapi TestClient 需要
 aiosqlite==0.22.1                                # 测试用内存/临时文件 SQLite，不依赖本机 PG
+
+# 让 start.sh 的 --reload-include .env 真正生效。
+# uvicorn 没装 watchfiles 时会退回 StatReload，而 StatReload 只 watch *.py
+# （uvicorn/supervisors/statreload.py 里 iter_py_files 写死 rglob("*.py")），
+# 并只打一行 "--reload-include and --reload-exclude have no effect unless watchfiles is installed."
+# 这行提示混在启动噪声里没人看，结果是改 .env 不重载 —— 填了 QQ_BOT_ADMIN_IDS 也不生效。
+watchfiles==1.3.0

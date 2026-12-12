@@ -273,3 +273,57 @@ export interface StreamErrorPayload {
   retryable?: boolean
   partial_text?: string
 }
+
+/** QQ 机器人：一个已绑定的号（openid 只回头尾掩码，全串不给前端） */
+export interface QqBindingItem {
+  id: string
+  openid_masked: string
+  channel: string
+  nickname: string | null
+  session_id: string | null
+  last_seen_at: string | null
+  created_at: string | null
+}
+
+/** POST /qqchat/bind-code：码只在这一次返回里出现（库里存 bcrypt，查不回来） */
+export interface QqBindCode {
+  code: string
+  expires_in: number
+  expires_at: string
+  how_to_use: string
+}
+
+/** DELETE /qqchat/bindings/{id}：origin=这行当初怎么来的，still_allowed=删完他还能不能问 */
+export interface QqUnbindResult {
+  unbound: boolean
+  remaining: number
+  origin: 'code' | 'whitelist' | string
+  still_allowed: boolean
+}
+
+/** GET /qqchat/status：车道状态 + 我的绑定，不含任何凭证 */
+export interface QqStatus {
+  enabled: boolean
+  running: boolean
+  connected: boolean
+  gateway_session_id?: string
+  intents: number
+  sandbox: boolean
+  discovery?: boolean
+  allowed_openids: number
+  received: number
+  answered: number
+  rejected: number
+  ignored?: number
+  was_connected?: boolean
+  last_event: string
+  last_error: string
+  last_reply_error: string
+  uptime_seconds?: number
+  block_reason: string
+  bindings: QqBindingItem[]
+  code_active: boolean
+  code_expires_at: string | null
+  ttl_minutes: number
+  lane_block_reason: string
+}

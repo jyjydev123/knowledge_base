@@ -30,6 +30,19 @@ api（路由/依赖）  →  schemas（入参出参）  →  services（业务�
 - **路由（`app/api/v1/*`）要薄**：只做「取参 → 调 crud/service → 组装 `ApiResponse`」。单函数超过 ~40 行、或含算法（切块、检索、prompt 拼装），抽到 `app/services/xxx.py`。
 - **CRUD（`app/db/crud/*`）不抛 HTTP 异常**：查不到返回 `None`，唯一索引冲突 `except IntegrityError: await db.rollback(); return None`，由路由决定提示语。
 - **service 层不碰 Session 之外的东西**：纯函数优先（chunker、prompt、解析器），方便单测。
+- **外部通道一律进 `app/integrations/<平台>/`，不要塞进 `api/` 或 `services/`**：
+  QQ 车道是三层里的第四种形状 —— 它**不是 HTTP 请求**（消息从 WebSocket 来），
+  所以没人给它递 Session、也没有 `Depends` 可用，那些活必须自己干：
+  ```
+  integrations/qq/gateway.py  只管传输（握手/心跳/重连/去重），不知道知识库存在
+  integrations/qq/binding.py  只管身份（白名单、绑定码、openid→user_id）
+  integrations/qq/bridge.py   只管胶水：每条消息各开一个 Session + 入站出站形状
+  services/qq_bot.py          只管一轮问答（这里才碰 RAG）
+  ```
+  规矩：**`services/` 不许 import `integrations/`**（方向反过来才是对的）。
+  否则以后接钉钉/微信时业务层会长出一堆 `if channel == 'qq'`，
+  而"以谁的身份检索"这个问题就会出现第二处答案 —— 那是越权 bug 的标准来源。
+  判定只看一处：`binding.identity_of()`。
 - **切块/向量归 `app/services/`，不要放回 `app/rag/`**：
   `chunker.py`（纯函数切块）、`vector_index.py`（chunks → pgvector）、`text_metrics.py`（token 估算）、
   `file_types.py`（上传类型策略：两套白名单 + 魔数嗅探，**两条上传车道共用**）、
@@ -180,8 +193,9 @@ data: {"status":200,"msg":"chunk","data":{"text":"你好"}}
 
 ## 5. CRUD / 数据库规范
 
-表一览（9 张，真源 `app/db/models.py`）：`users` / `tokens` / `password_reset_codes` /
-`knowledge_bases` / `kb_shares` / `documents` / `chunks` / `chat_sessions` / `chat_messages`。
+表一览（11 张，真源 `app/db/models.py`）：`users` / `tokens` / `password_reset_codes` /
+`knowledge_bases` / `kb_shares` / `documents` / `chunks` / `chat_sessions` / `chat_messages` /
+`qq_bindings` / `qq_bind_codes`（后两张是 QQ 机器人车道，见 `docs/QQBOT.md`）。
 外加 PGVector 自己建的 `langchain_pg_collection` / `langchain_pg_embedding`（不属于模型，
 `init_db.py --check` 会把它们报成「库里存在、模型里没有」，**这是正常的**）。
 
@@ -393,7 +407,7 @@ Zed / CI 用的都是 `pyproject.toml` 里的 `[tool.basedpyright]`，模式钉�
 | --- | --- | --- |
 | `userrouter.py` | `POST /update·/delete·/reset_password` 非 REST | 历史遗留，保留兼容；新模块用 REST（`/documents` 已在用 `DELETE`） |
 | `documentrouter.py` | `GET /detail`、`GET /status` 用 query 参数、`DELETE /delete/{id}` 路径重复动词 | 历史遗留，暂不改（改了前端要跟着动）；新模块一律 REST |
-| `kbrouter.py`、`documentrouter.py`、`searchrouter.py` | **M0 已补**：35 条端点全部实现（知识库 5 + 授权 3 + 文档 8 + 对话 8 + 用户 **10** + 搜索 1） | 建库/删库从此有 HTTP 途径，前端不再需要脚本建库 |
+| `kbrouter.py`、`documentrouter.py`、`searchrouter.py` | **M0 已补**：35 条端点全部实现（知识库 5 + 授权 3 + 文档 8 + 对话 8 + 用户 **10** + 搜索 1）；此后新增「忘记密码」2 条与 **QQ 机器人 5 条**（实测 `app.openapi()`：/api 前缀 38 路径 / 41 操作） | 建库/删库从此有 HTTP 途径，前端不再需要脚本建库 |
 | `kbrouter.py` 路由顺序 | `DELETE /kb/{kb_id}` 必须排在 `DELETE /kb/share` **之后**（FastAPI 按注册顺序匹配，`share` 会被当 uuid → 422） | 有防回归测试钉住；新增 `/kb/xxx` 静态 DELETE 都要写在它前面 |
 | 上传体积上限 | 已是配置项 `UPLOAD_MAX_SIZE_MB` / `IMAGE_MAX_SIZE_MB`（原 20MB 路由常量去掉） | 模块级 `MAX_UPLOAD_BYTES` 保留为生效值（测试靠 monkeypatch 它触发 413）；改 .env 后需重启进程才生效 |
 | 文本质量闸门 | `PARSE_GARBLED_MAX_RATIO`（默认 0.15）在切块前判，乱码 PDF 直接 failed；历史数据用 `scripts/check_document_quality.py` 扫 | 判定用「允许清单」（ASCII / 拉丁扩展 / CJK / 标点 / 表格框线）而不是黑名单：字形编码会随机落进阿拉伯文、佉卢文这类不该出现的区块，黑名单永远列不全 |

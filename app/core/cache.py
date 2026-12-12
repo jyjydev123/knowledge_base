@@ -191,6 +191,40 @@ async def set_json(key: str, value: dict, ttl_seconds: int | None = None) -> boo
     return True
 
 
+# Redis 缺席时的进程内计数窗口。键数封顶，否则内存随攻击者数量线性上涨。
+_local_counts: dict[str, tuple[float, int]] = {}
+_LOCAL_CEILING = 1024
+
+
+def _local_incr(key: str, ttl_seconds: int) -> int:
+    """进程内计数（语义对齐 Redis：首次计数设 TTL，之后不滑动）
+
+    为什么要有它：`incr` 返回 None 时所有调用方都 fail-open（放行），
+    而**这台机器本来就没装 Redis** —— 于是限流与防爆破两道闸
+    在当前部署形态下等于不存在。fail-open 的原则是"缓存坏了别挡正常用户"，
+    不是"没有缓存就可以不限流"。多 worker 时是每进程各限各的，
+    宽松但远好过不限；要真精确限流请把 Redis 装起来。
+    """
+    now = time.monotonic()
+    started, count = _local_counts.get(key, (now, 0))
+    if now - started >= max(int(ttl_seconds), 1):
+        started, count = now, 0
+    count += 1
+    _local_counts[key] = (started, count)
+    if len(_local_counts) > _LOCAL_CEILING:
+        for stale in [k for k, (stamp, _c) in _local_counts.items() if now - stamp >= max(int(ttl_seconds), 1)][:128]:
+            _local_counts.pop(stale, None)
+    return count
+
+
+def reset_local_counts(key: str | None = None) -> None:
+    """测试夹具用：清掉（或只清某个键的）进程内计数"""
+    if key is None:
+        _local_counts.clear()
+    else:
+        _local_counts.pop(key, None)
+
+
 async def incr(key: str, ttl_seconds: int) -> int | None:
     """计数器 +1 并保证有 TTL，返回**当前计数**；拿不到结果返回 None（调用方必须当"没限到"）
 
@@ -206,14 +240,15 @@ async def incr(key: str, ttl_seconds: int) -> int | None:
     """
     client = await get_client()
     if client is None:
-        return None
+        # 没有客户端 ≠ 没有窗口：这里必须给出计数，否则调用方一律 fail-open
+        return _local_incr(key, ttl_seconds)
     try:
         count = int(await client.incr(key))
         if count == 1:
             await client.expire(key, max(int(ttl_seconds), 1))
     except Exception as exc:  # noqa: BLE001
         _mark_disabled(f"计数失败（{type(exc).__name__}: {exc}）", error=True)
-        return None
+        return _local_incr(key, ttl_seconds)
     _mark_ok()
     return count
 

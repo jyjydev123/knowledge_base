@@ -79,6 +79,65 @@ async def rows(session):
 
 
 # ---------------- 申请 ----------------
+
+def test_ip限流在没有Redis时仍然生效(client, register, run, monkeypatch):
+    """回归：`cache.incr` 以前在 Redis 缺席时返回 None → 这道闸整个不存在
+
+    本机就没装 Redis，所以"IP 每小时最多 N 次"一直是纸面配置。
+    现在 incr 退回**进程内**窗口，这条用例钉三件事：
+      ① 越界真的会 429（限流生效了）；
+      ② 越界期间**不往库里塞码**（否则攻击者用限流当免费写库放大器）；
+      ③ 清空进程内窗口就能恢复（证明拦他的确实是这个窗口，而不是账号冷却）。
+
+    账号冷却刻意设 0：不然 429 是冷却给的，这条用例就什么都没测到。
+    """
+    monkeypatch.setattr(settings, "RESET_REQUEST_IP_LIMIT", 3)
+    monkeypatch.setattr(settings, "RESET_REQUEST_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(settings, "RESET_REQUEST_IP_WINDOW_SECONDS", 3600)
+    register(username="ipflood", email="ipflood@example.com")
+
+    async def count(session):
+        return len(await rows(session))
+
+    for _ in range(3):
+        assert ask(client, "ipflood").status_code == 200
+    assert run(count) == 3
+
+    fourth = ask(client, "ipflood")
+    assert fourth.status_code == 429, fourth.text
+    assert run(count) == 3, "被限流挡掉的请求不该往库里写码（bcrypt 也省了）"
+
+    # 窗口清掉就恢复：证明这道闸真的由进程内计数器在管
+    from app.core import cache as cache_module
+
+    cache_module.reset_local_counts()
+    assert ask(client, "ipflood").status_code == 200
+    assert run(count) == 4
+
+
+def test_限流打开后匿名响应不再逐字相同(client, register, monkeypatch):
+    """把一条**已存在的口径差异**钉成用例，免得以后误以为它不存在
+
+    账号不存在 → 一路短路，永远 200；账号存在 → 会被冷却或 IP 闸打成 429。
+    所以"匿名接口响应逐字相同"这条只在**没有触发限流**时成立；
+    连续打同一个存在的账号就能把它和"不存在的账号"区分开。
+    这是本项目刻意接受的取舍（冷却要给用户可见的等待秒数），
+    要收紧就得把 429 也统一成 200 —— 那是产品决定，先用例锁住现状。
+    """
+    monkeypatch.setattr(settings, "RESET_REQUEST_IP_LIMIT", 2)
+    monkeypatch.setattr(settings, "RESET_REQUEST_COOLDOWN_SECONDS", 0)
+    register(username="floodme", email="floodme@example.com")
+    from app.core import cache as cache_module
+
+    cache_module.reset_local_counts()
+    for _ in range(2):
+        assert ask(client, "floodme").status_code == 200
+    ghost = ask(client, "nosuchaccount")
+    real = ask(client, "floodme")
+    assert ghost.status_code == 200 and real.status_code == 429
+    cache_module.reset_local_counts()
+
+
 def test_forgot_password_known_account_issues_code(client, register):
     register()
     body = assert_envelope(ask(client, "zhangsan"), 200)

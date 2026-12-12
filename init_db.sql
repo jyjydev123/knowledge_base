@@ -75,9 +75,26 @@ CREATE TABLE IF NOT EXISTS password_reset_codes (
 	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE
 );
 
+CREATE INDEX IF NOT EXISTS ix_pwd_code_expires ON password_reset_codes (expires_at);
+
 CREATE INDEX IF NOT EXISTS ix_pwd_code_user_created ON password_reset_codes (user_id, created_at);
 
-CREATE INDEX IF NOT EXISTS ix_pwd_code_expires ON password_reset_codes (expires_at);
+CREATE TABLE IF NOT EXISTS qq_bind_codes (
+	id UUID NOT NULL, 
+	code_hash VARCHAR(72) NOT NULL, 
+	user_id UUID NOT NULL, 
+	expires_at TIMESTAMP WITH TIME ZONE NOT NULL, 
+	used_at TIMESTAMP WITH TIME ZONE, 
+	attempts INTEGER DEFAULT 0 NOT NULL, 
+	openid VARCHAR(64), 
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS ix_qq_bind_code_expires ON qq_bind_codes (expires_at);
+
+CREATE INDEX IF NOT EXISTS ix_qq_bind_code_user_created ON qq_bind_codes (user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS tokens (
 	id UUID NOT NULL, 
@@ -92,9 +109,9 @@ CREATE TABLE IF NOT EXISTS tokens (
 	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS ix_tokens_expires ON tokens (expires_at);
-
 CREATE INDEX IF NOT EXISTS ix_tokens_user_expires ON tokens (user_id, expires_at);
+
+CREATE INDEX IF NOT EXISTS ix_tokens_expires ON tokens (expires_at);
 
 CREATE TABLE IF NOT EXISTS chat_sessions (
 	id UUID NOT NULL, 
@@ -196,8 +213,29 @@ CREATE TABLE IF NOT EXISTS chunks (
 	FOREIGN KEY(owner_id) REFERENCES users (id) ON DELETE CASCADE
 );
 
+CREATE INDEX IF NOT EXISTS ix_chunk_owner_kb ON chunks (owner_id, kb_id);
+
 CREATE INDEX IF NOT EXISTS ix_chunk_kb ON chunks (kb_id);
 
-CREATE INDEX IF NOT EXISTS ix_chunk_owner_kb ON chunks (owner_id, kb_id);
+CREATE TABLE IF NOT EXISTS qq_bindings (
+	id UUID NOT NULL, 
+	openid VARCHAR(64) NOT NULL, 
+	user_id UUID NOT NULL, 
+	session_id UUID, 
+	channel VARCHAR(16) DEFAULT 'c2c' NOT NULL, 
+	nickname VARCHAR(64), 
+	created_by VARCHAR(16) DEFAULT 'code' NOT NULL, 
+	last_seen_at TIMESTAMP WITH TIME ZONE, 
+	created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL, 
+	updated_at TIMESTAMP WITH TIME ZONE, 
+	PRIMARY KEY (id), 
+	UNIQUE (openid), 
+	FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE, 
+	FOREIGN KEY(session_id) REFERENCES chat_sessions (id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_qq_binding_last_seen ON qq_bindings (last_seen_at);
+
+CREATE INDEX IF NOT EXISTS ix_qq_binding_user ON qq_bindings (user_id);
 
 COMMIT;

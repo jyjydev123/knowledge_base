@@ -742,7 +742,7 @@ curl -s -X POST localhost:8000/api/v1/user/reset_password/verify \
 带 `?account=xxx` 打开直接进第二步；重发按钮按 60s 倒计时（服务端才是真闸门）。
 不再有"点邮件链接带 token 进来"这条路径，所以 `RESET_LINK_BASE` 这个配置项**已删除**。
 
-## 数据表（9 张）
+## 数据表（11 张）
 
 ```
 users            账号：role(user/admin) / is_active / last_login_at / deleted_at
@@ -765,6 +765,13 @@ chat_sessions      会话头：user_id + kb_id(可空，删库置 NULL) + title 
 chat_messages      消息：session_id(级联删) + user_id(冗余，鉴权只认它) + role + content + seq + token_count + sources
 ```
 
+```
+qq_bindings      QQ 号↔账号映射：openid(唯一) + user_id(级联删) + session_id(删会话置 NULL)
+                 + channel/nickname/created_by/last_seen_at  ← 机器人车道的**唯一权限来源**
+qq_bind_codes    一次性绑定码：code_hash(bcrypt) + expires_at + used_at + attempts + openid
+                 （和 password_reset_codes 同一套口径：6 位数字存 sha256 等于没存）
+```
+
 两张会话表现在被三处用到：`app/rag/chat.py`（存取）、`app/rag/answer.py`（一轮问答的编排）、`app/api/v1/aichatrouter.py`（8 条路由，已 include）。对话页可以直接联调。
 `summary_seq` 是**摘要水位线**：`seq <= summary_seq` 的消息已经折进 `summary` 了，
 下次压缩从这条线之后开始 —— 没有它，同一段对话会被反复折叠、摘要越滚越长。
@@ -775,10 +782,10 @@ chat_messages      消息：session_id(级联删) + user_id(冗余，鉴权只�
 .venv/bin/python -m pytest      # 用临时 SQLite 跑完整流程，不依赖 PostgreSQL
 ```
 
-当前 **524 passed / 20 文件**：35 用户 · 49 文档 · 21 上传闸门与图片车道 · 33 对话接口 · 28 会话服务
+当前 **643 passed / 23 文件**：35 用户 · 49 文档 · 21 上传闸门与图片车道 · 33 对话接口 · 28 会话服务
 · 25 切块入库 · 33 向量检索 · 23 知识库 M0 · 14 Redis 缓存 · 18 共享授权 · 15 解析 · 9 搜索
 · 39 忘记密码 · 14 日志层 · 22 检索质量
-· 68 记忆 · 27 输出 · 20 启动健康 · 6 表结构。
+· 68 记忆 · 27 输出 · 20 启动健康 · 6 表结构 · **84 QQ 机器人**（无网络无凭证也能跑）。
 
 向量检索的测试也**不出网、不依赖 PG**：`OpenAIEmbeddings` 换成只记录参数的假类（断言的正是
 `chunk_size=10`、`dimensions=1024` 这些会真花钱/真报 400 的参数），向量库换成假 store，

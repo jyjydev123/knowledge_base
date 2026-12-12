@@ -22,6 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.api.v1.aichatrouter import router as aichat_router
 from app.api.v1.documentrouter import router as document_router
 from app.api.v1.kbrouter import router as kb_router
+from app.api.v1.qqchatrouter import router as qqchat_router
 from app.api.v1.searchrouter import router as search_router
 from app.api.v1.userrouter import router as user_router
 from app.core import cache, logging_conf, startup
@@ -41,11 +42,62 @@ async def prepare_schema() -> dict:
     return await startup.ensure_schema_on_startup()
 
 
+async def qq_bot_bootstrap() -> dict:
+    """按配置拉起 QQ 长连接 -> {"started": bool, "detail": str}
+
+    为什么默认**不**自动连：一条 QQ 消息 = 一次真检索 + 一次真模型调用，
+    填完凭证就自动上线等于在没人盯着的时候把计费接口挂在外面。
+    所以 QQ_BOT_START_ON_BOOT 默认 False，真机调试靠管理员调
+    POST /api/v1/qqchat/gateway/start；要常驻再把它打开。
+
+    为什么懒导入 + 全量兜异常：qqpybot / websockets 没装、凭证非法、
+    事件循环异常，都只是"QQ 里问不到"，**不许**拖垮 HTTP 服务启动。
+    失败原因同时写进 /health 的 qq_bot.reason，不用翻日志就能看见。
+    """
+    if not settings.QQ_BOT_ENABLED or not settings.QQ_BOT_START_ON_BOOT:
+        detail = settings.qq_bot_lane_block_reason or "按配置不自动启动"
+        # 只在「已经启用、只是没开自动连」时提醒。为什么必须打日志而不只写进 /health：
+        # `./start.sh` 默认带 --reload，**改一次 .env 就重启一次进程**，而这条车道
+        # 重启后不会自己连回去 —— 手机侧看到的是平台的「机器人灵魂不在线」，
+        # 而日志里一个字都没有，排查的人会往网络/凭证方向找，白绕一圈。
+        if settings.QQ_BOT_ENABLED and not settings.QQ_BOT_START_ON_BOOT:
+            logger.warning(
+                "QQ 已启用但不会自动连接（QQ_BOT_START_ON_BOOT=False）："
+                "进程每次重启或热重载之后都要重新拉起长连接"
+                "（网页「我的 → QQ 机器人」或 POST /api/v1/qqchat/gateway/start）。"
+                "本地联调建议直接把它设成 True，否则手机侧只会看到平台的「灵魂不在线」。"
+            )
+        return {"started": False, "detail": detail}
+    try:
+        from app.integrations.qq import bridge
+
+        started, detail = await bridge.start()
+        logger.info("QQ 长连接启动结果：%s（%s）", "已启动" if started else "未启动", detail)
+        return {"started": started, "detail": detail}
+    except Exception as exc:  # noqa: BLE001 - 车道起不来只降级，不阻断应用
+        logger.warning("QQ 长连接启动失败（网页功能不受影响）：%s: %s", type(exc).__name__, str(exc)[:200])
+        return {"started": False, "detail": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+
+async def qq_bot_shutdown() -> None:
+    """关停长连接。uvicorn --reload 每轮重启都会走这里：
+    不关干净就变成两条连接收同一份消息，症状是"同一句话被回答两遍"
+    """
+    try:
+        from app.integrations.qq import bridge
+
+        await bridge.stop()
+    except Exception:  # noqa: BLE001 - 关停阶段 Anything else 都只是噪声
+        logger.debug("QQ 长连接无需关停（未安装或未启动）", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     # 内存库/未配库会在 startup 里短路，所以测试车道（with TestClient）不会因此多连一次库
     await prepare_schema()
+    await qq_bot_bootstrap()
     yield
+    await qq_bot_shutdown()
     # 关掉 Redis 连接池。不关的话 uvicorn --reload 时每轮重启都留一批半开连接，
     # 攒到 max_connections 就再也没法建缓存（症状是"跑了一会儿缓存突然全失效"）。
     await cache.aclose()
@@ -171,6 +223,7 @@ app.include_router(document_router, prefix=settings.API_V1_PREFIX)
 app.include_router(kb_router, prefix=settings.API_V1_PREFIX)
 app.include_router(aichat_router, prefix=settings.API_V1_PREFIX)
 app.include_router(search_router, prefix=settings.API_V1_PREFIX)
+app.include_router(qqchat_router, prefix=settings.API_V1_PREFIX)
 
 
 @app.get("/", response_model=ApiResponse[dict], summary="根路径", tags=["Meta"])
